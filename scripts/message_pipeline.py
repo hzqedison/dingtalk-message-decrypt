@@ -180,7 +180,7 @@ def load_inputs(paths):
         files = sorted(p for p in path.iterdir() if p.suffix in ('.json', '.jsonl')) if path.is_dir() else [path]
         for file in files:
             raw = file.read_bytes()
-            payloads = [strict_json(line) for line in raw.decode('utf-8-sig').splitlines() if line.strip()] if file.suffix == '.jsonl' else [strict_json(raw)]
+            payloads = [strict_json(line) for line in raw.decode('utf-8-sig').split('\n') if line.strip()] if file.suffix == '.jsonl' else [strict_json(raw)]
             sources.append({'path': str(file.resolve()), 'sha256': sha(raw)})
             for payload in payloads:
                 rows.extend(messages_of(payload))
@@ -339,7 +339,7 @@ class FullDecryptor:
 def load_client_index(paths):
     index = defaultdict(list)
     for path in paths:
-        for line in Path(path).read_text(encoding='utf-8').splitlines():
+        for line in Path(path).read_text(encoding='utf-8').split('\n'):
             if not line.strip():
                 continue
             row = strict_json(line)
@@ -358,7 +358,7 @@ def migrate_local_results(path, cache, current):
     if not path.exists():
         return migrated
     candidates = defaultdict(list)
-    for line in path.read_text(encoding='utf-8').splitlines():
+    for line in path.read_text(encoding='utf-8').split('\n'):
         try:
             record = strict_json(line)
             row, result = record['original'], record['resolution']['body']

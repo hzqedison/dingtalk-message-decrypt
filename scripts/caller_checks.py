@@ -18,7 +18,8 @@ def mode_args(mode):
 
 
 def read_rows(path):
-    return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()
+    # JSONL records end at LF, not at Unicode separators inside JSON strings.
+    return [json.loads(line) for line in path.read_text(encoding='utf-8').split('\n')
             if line.strip()]
 
 
