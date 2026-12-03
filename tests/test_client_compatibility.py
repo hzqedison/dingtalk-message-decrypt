@@ -14,7 +14,7 @@ import client_compatibility as compatibility
 from client_doctor import inspect_dll
 from native_decryptor import NativeDecryptor
 from client_runtime import ding_key_provider, conversation_identity
-from client_layouts import select_binary_layout, LEGACY_LAYOUT, LAYOUT_261018001, LAYOUT_261021001, LAYOUT_261029005
+from client_layouts import select_binary_layout, LEGACY_LAYOUT, LAYOUT_261018001, LAYOUT_261021001, LAYOUT_261029005, LAYOUT_261117008
 
 
 class CompatibilityTests(unittest.TestCase):
@@ -85,16 +85,16 @@ class CompatibilityTests(unittest.TestCase):
                 select_binary_layout(raw, 'ding_key_provider')
         self.assertEqual(caught.exception.reason, 'client_adapter_not_implemented')
 
-    def test_all_four_profiles_dispatch_without_mutating_prior_layouts(self):
+    def test_all_five_profiles_dispatch_without_mutating_prior_layouts(self):
         from dataclasses import replace, asdict
-        layouts = (LEGACY_LAYOUT, LAYOUT_261018001, LAYOUT_261021001, LAYOUT_261029005)
+        layouts = (LEGACY_LAYOUT, LAYOUT_261018001, LAYOUT_261021001, LAYOUT_261029005, LAYOUT_261117008)
         saved = [asdict(layout) for layout in layouts]
-        raws = [b'layout-fixture-' + bytes([i]) for i in range(4)]
+        raws = [b'layout-fixture-' + bytes([i]) for i in range(5)]
         profiles = tuple(replace(p, dll_sha256=hashlib.sha256(raw).hexdigest())
                          for p, raw in zip(compatibility.PROFILES, raws))
-        self.assertEqual(len(profiles), 4)
+        self.assertEqual(len(profiles), 5)
         with patch.object(compatibility, 'PROFILES', profiles):
-            for i in (3, 2, 0, 1, 3, 2):
+            for i in (4, 3, 2, 0, 1, 4, 3, 2):
                 for capability in profiles[i].capabilities:
                     profile, layout = select_binary_layout(raws[i], capability)
                     self.assertIs(profile, profiles[i])
@@ -116,6 +116,24 @@ class CompatibilityTests(unittest.TestCase):
             with self.assertRaises(compatibility.ClientCompatibilityError) as caught:
                 select_binary_layout(raw, 'typed_messages')
         self.assertEqual(caught.exception.reason, 'client_capability_not_supported')
+
+    def test_261117_limited_adapter_keeps_runtime_and_typed_gates_separate(self):
+        from dataclasses import replace
+        raw = b'synthetic 261117 file'
+        profile = replace(compatibility.CLIENT_261117008,
+                          dll_sha256=hashlib.sha256(raw).hexdigest())
+        with patch.object(compatibility, 'PROFILES', (profile,)):
+            for capability in ('ding_key_provider', 'conversation_identity'):
+                selected, layout = select_binary_layout(raw, capability)
+                self.assertIs(selected, profile)
+                self.assertIs(layout, LAYOUT_261117008)
+            info = compatibility.assess_fingerprint(profile.dll_sha256)
+            self.assertFalse(info['runtime_validation_performed'])
+            self.assertFalse(info['key_lookup_attempted'])
+            with self.assertRaises(compatibility.ClientCompatibilityError) as caught:
+                select_binary_layout(raw, 'typed_messages')
+        self.assertEqual(caught.exception.reason, 'client_capability_not_supported')
+        self.assertNotEqual(LAYOUT_261117008.key_slot_rva, LAYOUT_261029005.key_slot_rva)
 
     def test_offline_doctor_unknown_and_missing_files_do_not_leak_path(self):
         with tempfile.TemporaryDirectory() as directory:

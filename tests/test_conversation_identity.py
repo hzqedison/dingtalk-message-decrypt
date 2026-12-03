@@ -236,6 +236,22 @@ class ProviderTests(unittest.TestCase):
         self.assertIsNone(reader.resolve('cid/target'))
         self.assertTrue(self.process.closed)
 
+    def test_default_scan_has_bounded_capacity_for_large_client(self):
+        self.memory.object()
+        reader = self.make()
+        self.assertEqual(reader.summary['byte_budget'], 8 * 1024**3)
+        self.assertEqual(reader.summary['seconds_budget'], 40)
+        self.assertTrue(reader.summary['scan_completed'])
+
+    def test_oversized_or_unbounded_scan_is_rejected_before_process_open(self):
+        for budget in (0, -1, True, 8 * 1024**3 + 1):
+            with self.subTest(budget=budget):
+                with self.assertRaises(ValueError):
+                    self.make(byte_budget=budget)
+        with self.assertRaises(ValueError):
+            self.make(seconds=41)
+        self.mocks[1].assert_not_called()
+
     def test_enumeration_failure_after_candidate_invalidates_result(self):
         self.memory.object()
         def broken(process):

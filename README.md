@@ -46,7 +46,7 @@ python <skill>/scripts/dws_decrypt.py --conversation-id <真实CID> --days 7 --o
 客户端升级后出现 `unsupported_client_fingerprint` 时，用
 `python <skill>/scripts/client_doctor.py --dll "<实际 MainFrame.dll 路径>"`
 生成离线指纹诊断。此时尚未进入密钥查找；不要添加新哈希来强行放行。
-三个客户端读取入口共用兼容注册表，自动选择上述两版的独立布局；其他指纹继续拒绝。
+三个客户端读取入口共用兼容注册表，自动选择已登记五版的独立布局；其他指纹继续拒绝。
 `adapter_validation=runtime_batch_reported` 表示收到限定批次的运行验收回执，
 不代表当前调用已恢复消息、全部历史可读或账号身份已独立核实。
 扩展方法与验收要求见 [客户端兼容性](references/client-compatibility.md)。

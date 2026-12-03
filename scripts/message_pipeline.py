@@ -58,11 +58,13 @@ def cipher_of(value):
 
 
 def plaintext(value):
+    # Preserve valid native rich-text mentions; reject other control characters.
+    control_check = re.sub(r'\x02[0-9]+\x01', '', value) if isinstance(value, str) else ''
     return (isinstance(value, str) and bool(value.strip()) and not cipher_of(value)
             and not re.match(r'^\d+_\d+_', value.strip())
             and not re.search(r'\|\|\d+\|\|\d+\|\|\d+\s*$', value)
             and not any(marker in value for marker in ('[加密消息', '[不可读消息]', '该消息被撤回', '该消息已撤回'))
-            and not any(ord(c) < 32 and c not in '\n\r\t' or 0xd800 <= ord(c) <= 0xdfff for c in value))
+            and not any(ord(c) < 32 and c not in '\n\r\t' or 0xd800 <= ord(c) <= 0xdfff for c in control_check))
 
 
 def body_of(row):

@@ -60,7 +60,9 @@
 
 `--client auto --local-crypto auto`（默认）先使用本地DING后端：dws `safechat`仅去掉外层，解析type/version后用确定匹配的客户端缓存key解包、AES-CBC解密；严格验证填充和UTF-8。该路径读取所选企业/版本的包装key，在Python内存中处理，不写key文件、不调用目标函数、不操作界面。`CRYPTO_DISABLED`只熔断服务端，不能关闭这个后端。
 
-身份来源：消息extension.oid或顶层oid优先，按客户端组织映射；消息另有显式corpId时须与映射一致。无oid但有显式corpId时按该企业选择版本key；两者均缺失时读取`chat conversation-info`，要求成功且返回openConversationId精确一致，群会话可使用该corpId并保留查询时间/响应摘要。单聊等未提供企业字段时，脚本对本批正文及引用的目标CID只扫描一次原生Conversation对象（40秒/3GiB上限）；完整扫描后按同一对象的external CID、internal CID及组织字段建立候选，要求双读稳定、所有候选一致、原生开关开/关的组织选择一致。身份来源为`native_conversation_candidate_consensus`，并不宣称已复现原生服务缓存选择。扫描失败本轮不反复重试，单CID元数据请求失败负缓存。
+身份来源：消息extension.oid或顶层oid优先，按客户端组织映射；消息另有显式corpId时须与映射一致。无oid但有显式corpId时按该企业选择版本key；两者均缺失时读取`chat conversation-info`，要求成功且返回openConversationId精确一致，群会话可使用该corpId并保留查询时间/响应摘要。单聊等未提供企业字段时，脚本对本批正文及引用的目标CID只扫描一次原生Conversation对象（40秒/8GiB上限）；完整扫描后按同一对象的external CID、internal CID及组织字段建立候选，要求双读稳定、所有候选一致、原生开关开/关的组织选择一致。身份来源为`native_conversation_candidate_consensus`，并不宣称已复现原生服务缓存选择。扫描失败本轮不反复重试，单CID元数据请求失败负缓存。
+
+会话身份扫描的字节容量从3GiB调至有界8GiB，以容纳长期运行客户端的增长；40秒时间上限、只读及精确目标CID、完整扫描后才接受、冲突拒绝和双读校验均不变。摘要记录实际配置的byte_budget/seconds_budget；触及任一上限仍不接受部分扫描结果。
 
 不同企业不试解。缺候选、身份分歧、未知身份、缺版本key继续未解决。会话当前企业是候选归属依据，不等于逐条历史归属已独立验证；消息显式oid不能被它覆盖。引用只用自己的身份或精确同ID正文结果，不继承父消息oid。扫描摘要见`local_crypto.native_conversation_provider`，完整来源证据随正文、引用及本地缓存保留。
 

@@ -33,6 +33,7 @@ VTABLE_RVA = LEGACY_LAYOUT.conversation_vtable_rva
 SELECTED = frozenset({'openConversationId', 'id', 'org_id', 'orgId'})
 SOURCE = 'native_conversation_candidate_consensus'
 LIMIT = 0x800000000000
+MAX_SCAN_BYTES = 8 * 1024**3
 
 
 class CandidateRejected(ValueError):
@@ -204,7 +205,7 @@ def _checked_regions(process):
 
 class ConversationIdentityProvider:
     """Scan once at construction; resolve only immutable, completed-scan consensus."""
-    def __init__(self, target, target_cids, *, seconds=40, byte_budget=3*1024**3,
+    def __init__(self, target, target_cids, *, seconds=40, byte_budget=MAX_SCAN_BYTES,
                  chunk_size=4*1024**2):
         if not isinstance(target, dict):
             raise TypeError('target must be a dict')
@@ -221,7 +222,7 @@ class ConversationIdentityProvider:
                 raise TypeError(key + ' must be a path')
         if type(seconds) not in (int, float) or not 0 < seconds <= 40:
             raise ValueError('seconds must be between 0 and 40')
-        if type(byte_budget) is not int or not 0 < byte_budget <= 3*1024**3:
+        if type(byte_budget) is not int or not 0 < byte_budget <= MAX_SCAN_BYTES:
             raise ValueError('Invalid byte budget')
         if type(chunk_size) is not int or not 16 <= chunk_size <= 4*1024**2:
             raise ValueError('Invalid scan chunk size')
@@ -235,7 +236,8 @@ class ConversationIdentityProvider:
         self.summary = {'pid': target['pid'], 'dll_sha256': profile.dll_sha256,
                         'client_profile': profile.id, 'adapter_validation': profile.validation,
                         'vtable_rva': hex(layout.conversation_vtable_rva), 'bytes_read': 0,
-                        'scan_completed': False, 'candidates': 0, 'regions_scanned': 0,
+                        'scan_completed': False, 'byte_budget': byte_budget,
+                        'seconds_budget': seconds, 'candidates': 0, 'regions_scanned': 0,
                         'regions_excluded': 0, 'unreadable_regions_excluded': 0,
                         'target_conversation_count': len(self.target_cids),
                         'started_utc': datetime.now(timezone.utc).isoformat(),
