@@ -77,6 +77,26 @@ class Process:
 
 
 class SelectionTests(unittest.TestCase):
+    def test_failed_read_requery_requires_valid_native_range_and_state(self):
+        def query(handle, address, pointer, size):
+            info = pointer._obj
+            info.BaseAddress, info.RegionSize = 0x600000, 0x1000
+            info.State, info.Protect, info.Type = 0x10000, 1, 0
+            return size
+        process = SimpleNamespace(handle=1, k=SimpleNamespace(VirtualQueryEx=query))
+        self.assertEqual(runtime._current_region(process, 0x600008), (0x600000, 0x1000, 0x10000, 1, 0))
+        for field, value in (('BaseAddress', 0x601000), ('RegionSize', 7), ('State', 3), ('Type', 5)):
+            def invalid(handle, address, pointer, size, field=field, value=value):
+                query(handle, address, pointer, size)
+                setattr(pointer._obj, field, value)
+                return size
+            process.k.VirtualQueryEx = invalid
+            with self.subTest(field=field), self.assertRaises(runtime.ScanIncomplete):
+                runtime._current_region(process, 0x600008)
+        process.k.VirtualQueryEx = lambda *args: 0
+        with self.assertRaises(runtime.ScanIncomplete):
+            runtime._current_region(process, 0x600008)
+
     def test_region_enumerator_must_reach_real_system_limit_without_gaps(self):
         class SystemInfoCall:
             def __call__(self, pointer):
@@ -147,7 +167,8 @@ class ProviderTests(unittest.TestCase):
                                     return_value=(struct.pack('<Q', self.memory.base+self.layout.conversation_first_rva),
                                                   self.profile, self.layout)),
                         patch.object(runtime, '_open_process', return_value=self.process),
-                        patch.object(runtime, '_checked_regions', side_effect=lambda p: iter(self.memory.regions))]
+                        patch.object(runtime, '_checked_regions', side_effect=lambda p: iter(self.memory.regions)),
+                        patch.object(runtime, '_current_region', side_effect=lambda p, a: next(r for r in self.memory.regions if r[0] <= a < r[0]+r[1]))]
         self.mocks = [p.start() for p in self.patches]
         for p in self.patches:
             self.addCleanup(p.stop)
@@ -221,13 +242,126 @@ class ProviderTests(unittest.TestCase):
         self.memory.object()
         self.memory.regions.append((0x600000, 0x1000, 0x1000, 4, 0x20000))
         original = self.process.read
+        attempts = []
         def partial(address, size):
+            if address == 0x600000:
+                attempts.append((address, size))
             return (b'', False) if address == 0x600000 else original(address, size)
         self.process.read = partial
         reader = self.make()
         self.assertEqual(reader.summary['stable_candidates'], 1)
         self.assertFalse(reader.summary['scan_completed'])
         self.assertIsNone(reader.resolve('cid/target'))
+        self.assertEqual(attempts, [(0x600000, 0x1000)] * 6)
+        self.assertEqual(reader.summary['scan_attempts'], 3)
+        self.assertEqual(reader.summary['region_read_retries'], 3)
+        self.assertEqual(reader.summary['region_reads_recovered'], 0)
+
+    def test_incomplete_pass_is_reenumerated_without_reusing_its_candidates(self):
+        self.memory.object()
+        self.memory.put(0x600000, bytes(0x1000))
+        self.memory.regions.append((0x600000, 0x1000, 0x1000, 4, 0x20000))
+        original = self.process.read
+        attempts = []
+        def transient(address, size):
+            if address == 0x600000:
+                attempts.append((address, size))
+                if len(attempts) <= 2:
+                    return b'', False
+            return original(address, size)
+        self.process.read = transient
+        reader = self.make()
+        self.assertTrue(reader.summary['scan_completed'])
+        self.assertEqual(reader.summary['scan_attempts'], 2)
+        self.assertEqual(reader.summary['stable_candidates'], 1)
+        self.assertEqual(reader.resolve('cid/target')['evidence']['candidate_count'], 1)
+        self.assertEqual(attempts, [(0x600000, 0x1000)] * 3)
+
+    def test_transient_partial_region_retries_exact_range_before_accepting(self):
+        self.memory.object()
+        self.memory.put(0x600000, bytes(0x1000))
+        self.memory.regions.append((0x600000, 0x1000, 0x1000, 4, 0x20000))
+        original = self.process.read
+        attempts = []
+        def transient(address, size):
+            if address == 0x600000:
+                attempts.append((address, size))
+                if len(attempts) == 1:
+                    return b'partial bytes must not be used', False
+            return original(address, size)
+        self.process.read = transient
+        reader = self.make()
+        self.assertTrue(reader.summary['scan_completed'])
+        self.assertEqual(reader.resolve('cid/target')['org_id'], 92)
+        self.assertEqual(attempts, [(0x600000, 0x1000)] * 2)
+        self.assertEqual(reader.summary['region_read_retries'], 1)
+        self.assertEqual(reader.summary['region_reads_recovered'], 1)
+        self.assertNotIn('incomplete_region_read', reader.summary['rejected'])
+
+    def test_region_retry_still_obeys_total_byte_budget(self):
+        self.memory.regions.append((0x600000, 0x1000, 0x1000, 4, 0x20000))
+        original = self.process.read
+        attempts = []
+        def partial(address, size):
+            if address == 0x600000:
+                attempts.append((address, size))
+                return b'', False
+            return original(address, size)
+        self.process.read = partial
+        reader = self.make(byte_budget=8+0x1000)
+        self.assertEqual(attempts, [(0x600000, 0x1000)])
+        self.assertEqual(reader.summary['bytes_read'], 8+0x1000)
+        self.assertFalse(reader.summary['scan_completed'])
+        self.assertIsNone(reader.resolve('cid/target'))
+        self.assertEqual(reader.summary['rejected']['time_or_byte_budget'], 1)
+        self.assertEqual(reader.summary['region_reads_recovered'], 0)
+
+    def test_scan_passes_share_one_byte_budget(self):
+        self.memory.regions.append((0x600000, 0x1000, 0x1000, 4, 0x20000))
+        original = self.process.read
+        attempts = []
+        def partial(address, size):
+            if address == 0x600000:
+                attempts.append((address, size))
+                return b'', False
+            return original(address, size)
+        self.process.read = partial
+        total_budget = 8+2*0x1000+8
+        reader = self.make(byte_budget=total_budget)
+        self.assertEqual(attempts, [(0x600000, 0x1000)] * 2)
+        self.assertEqual(reader.summary['bytes_read'], total_budget)
+        self.assertEqual(reader.summary['scan_attempts'], 2)
+        self.assertFalse(reader.summary['scan_completed'])
+        self.assertIsNone(reader.resolve('cid/target'))
+        self.assertEqual(reader.summary['rejected']['time_or_byte_budget'], 1)
+
+    def test_requery_excludes_only_newly_deallocated_pages(self):
+        self.memory.object()
+        self.memory.put(0x600000, bytes(0x1000))
+        self.memory.regions.append((0x600000, 0x2000, 0x1000, 4, 0x20000))
+        def current(process, address):
+            if address < 0x601000:
+                return 0x600000, 0x1000, 0x1000, 4, 0x20000
+            return 0x601000, 0x1000, 0x10000, 1, 0
+        self.mocks[3].side_effect = current
+        reader = self.make()
+        self.assertTrue(reader.summary['scan_completed'])
+        self.assertEqual(reader.resolve('cid/target')['org_id'], 92)
+        self.assertEqual(reader.summary['changed_regions_excluded'], 1)
+        self.assertEqual(reader.summary['changed_region_fragments_read'], 1)
+        self.assertEqual(reader.summary['region_requeries'], 2)
+        self.assertEqual(reader.summary['scan_attempts'], 1)
+
+    def test_failed_requery_never_accepts_partial_scan(self):
+        self.memory.object()
+        self.memory.regions.append((0x600000, 0x1000, 0x1000, 4, 0x20000))
+        self.mocks[3].side_effect = runtime.ScanIncomplete('region_requery_incomplete')
+        original = self.process.read
+        self.process.read = lambda a, n: (b'', False) if a == 0x600000 else original(a, n)
+        reader = self.make()
+        self.assertFalse(reader.summary['scan_completed'])
+        self.assertIsNone(reader.resolve('cid/target'))
+        self.assertEqual(reader.summary['changed_regions_excluded'], 0)
 
     def test_budget_interrupt_not_complete(self):
         self.memory.object()

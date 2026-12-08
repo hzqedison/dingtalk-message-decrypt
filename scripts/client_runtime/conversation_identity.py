@@ -23,7 +23,7 @@ finally:
 # Existing runtime scripts use sibling imports. Restore the caller's path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
-    from capture_message_evidence import ReadOnlyProcess
+    from capture_message_evidence import ReadOnlyProcess, MBI
     from capture_typed_messages import read_string
     from native_string_map import read_string_map
 finally:
@@ -175,6 +175,23 @@ def _open_process(target):
     return ReadOnlyProcess(target['pid'], target['exe'])
 
 
+def _eligible_region(state, protect, kind):
+    return state == 0x1000 and kind in (0x20000, 0x40000) and not protect & 0x101 and protect & 0xff in (2, 4, 8)
+
+
+def _current_region(process, address):
+    """Requery a failed range; never infer deallocation from a read failure."""
+    info = MBI()
+    got = process.k.VirtualQueryEx(process.handle, address, ctypes.byref(info), ctypes.sizeof(info))
+    base, size = info.BaseAddress or 0, info.RegionSize
+    if (got != ctypes.sizeof(info) or base % 8 or size <= 0 or size % 8
+            or not base <= address < base+size <= LIMIT
+            or info.State not in (0x1000, 0x2000, 0x10000)
+            or info.Type not in (0, 0x20000, 0x40000, 0x1000000)):
+        raise ScanIncomplete('region_requery_incomplete')
+    return base, size, info.State, info.Protect, info.Type
+
+
 def _checked_regions(process):
     """ReadOnlyProcess.regions silently stops on failure; verify actual address-space end."""
     class SystemInfo(ctypes.Structure):
@@ -204,7 +221,7 @@ def _checked_regions(process):
 
 
 class ConversationIdentityProvider:
-    """Scan once at construction; resolve only immutable, completed-scan consensus."""
+    """Bounded scan passes; resolve only immutable, completed-pass consensus."""
     def __init__(self, target, target_cids, *, seconds=40, byte_budget=MAX_SCAN_BYTES,
                  chunk_size=4*1024**2):
         if not isinstance(target, dict):
@@ -237,7 +254,11 @@ class ConversationIdentityProvider:
                         'client_profile': profile.id, 'adapter_validation': profile.validation,
                         'vtable_rva': hex(layout.conversation_vtable_rva), 'bytes_read': 0,
                         'scan_completed': False, 'byte_budget': byte_budget,
-                        'seconds_budget': seconds, 'candidates': 0, 'regions_scanned': 0,
+                        'seconds_budget': seconds, 'scan_attempts': 0,
+                        'candidates': 0, 'regions_scanned': 0,
+                        'region_read_retries': 0, 'region_reads_recovered': 0,
+                        'region_requeries': 0, 'changed_regions_excluded': 0,
+                        'changed_region_fragments_read': 0,
                         'regions_excluded': 0, 'unreadable_regions_excluded': 0,
                         'target_conversation_count': len(self.target_cids),
                         'started_utc': datetime.now(timezone.utc).isoformat(),
@@ -263,55 +284,96 @@ class ConversationIdentityProvider:
             if read(self.base+layout.conversation_vtable_rva, 8) != expected:
                 raise ValueError('Live Conversation vtable mismatch')
             needle = struct.pack('<Q', self.base + layout.conversation_vtable_rva)
-            for base, size, state, protect, kind in _checked_regions(self._process):
-                if time.monotonic() >= deadline:
-                    raise ScanIncomplete('time_or_byte_budget')
-                eligible = state == 0x1000 and kind in (0x20000, 0x40000) and not protect & 0x101 and protect & 0xff in (2, 4, 8)
-                if not eligible:
-                    self.summary['regions_excluded'] += 1
-                    if state == 0x1000 and (protect & 0x101 or protect & 0xff not in (2, 4, 8, 0x10, 0x20, 0x40, 0x80)):
-                        self.summary['unreadable_regions_excluded'] += 1
-                    continue
-                self.summary['regions_scanned'] += 1
-                offset = 0
-                while offset < size:
-                    count = min(chunk_size, size-offset)
-                    try:
-                        raw = read(base+offset, count)
-                    except CandidateRejected:
-                        rejected['incomplete_region_read'] += 1
-                        incomplete = True
-                        break
-                    pos = raw.find(needle)
-                    while pos >= 0:
-                        if time.monotonic() >= deadline:
-                            raise ScanIncomplete('time_or_byte_budget')
-                        address = base+offset+pos
-                        if address % 8 == 0 and address not in seen:
-                            seen.add(address)
-                            self.summary['candidates'] += 1
-                            first = None
+            # Re-enumerate after a transient region failure, within ONE shared
+            # time/byte budget. Never combine candidates from incomplete passes.
+            for attempt in range(3):
+                self.summary['scan_attempts'] = attempt+1
+                incomplete = False
+                candidates, blocked, seen = [], set(), set()
+                for base, size, state, protect, kind in _checked_regions(self._process):
+                    if time.monotonic() >= deadline:
+                        raise ScanIncomplete('time_or_byte_budget')
+                    eligible = _eligible_region(state, protect, kind)
+                    if not eligible:
+                        self.summary['regions_excluded'] += 1
+                        if state == 0x1000 and (protect & 0x101 or protect & 0xff not in (2, 4, 8, 0x10, 0x20, 0x40, 0x80)):
+                            self.summary['unreadable_regions_excluded'] += 1
+                        continue
+                    self.summary['regions_scanned'] += 1
+                    offset = 0
+                    while offset < size:
+                        advance_to = None
+                        count = min(chunk_size, size-offset)
+                        try:
+                            raw = read(base+offset, count)
+                        except CandidateRejected:
+                            # Retry only the exact range; discard partial bytes.
+                            self.summary['region_read_retries'] += 1
                             try:
-                                first = snapshot(address, read, self.base, self.target_cids, layout)
-                                second = snapshot(address, read, self.base, self.target_cids, layout)
-                                if first != second:
-                                    blocked.add(second['api_conversation_id'])
-                                    raise CandidateRejected('changed_on_reread', first['api_conversation_id'])
-                                candidates.append({**first, 'object_address': hex(address)})
-                            except CandidateRejected as error:
-                                rejected[str(error)] += 1
-                                if error.cid:
-                                    blocked.add(error.cid)
-                                if first:
-                                    blocked.add(first['api_conversation_id'])
-                        pos = raw.find(needle, pos+1)
-                    if offset+count >= size:
+                                raw = read(base+offset, count)
+                            except CandidateRejected:
+                                self.summary['region_requeries'] += 1
+                                current, length, current_state, current_protect, current_kind = _current_region(self._process, base+offset)
+                                boundary = min(base+size, current+length)
+                                if not _eligible_region(current_state, current_protect, current_kind):
+                                    # Exclude only ranges NOW proven ineligible by
+                                    # VirtualQueryEx, not merely unreadable bytes.
+                                    self.summary['changed_regions_excluded'] += 1
+                                    offset = boundary-base
+                                    continue
+                                if boundary >= base+offset+count:
+                                    rejected['incomplete_region_read'] += 1
+                                    incomplete = True
+                                    break
+                                count = boundary-(base+offset)
+                                try:
+                                    raw = read(base+offset, count)
+                                except CandidateRejected:
+                                    rejected['incomplete_region_read'] += 1
+                                    incomplete = True
+                                    break
+                                self.summary['changed_region_fragments_read'] += 1
+                                # Native region boundaries are 8-byte aligned;
+                                # no accepted aligned vtable can straddle one.
+                                advance_to = boundary-base
+                            else:
+                                self.summary['region_reads_recovered'] += 1
+                        pos = raw.find(needle)
+                        while pos >= 0:
+                            if time.monotonic() >= deadline:
+                                raise ScanIncomplete('time_or_byte_budget')
+                            address = base+offset+pos
+                            if address % 8 == 0 and address not in seen:
+                                seen.add(address)
+                                self.summary['candidates'] += 1
+                                first = None
+                                try:
+                                    first = snapshot(address, read, self.base, self.target_cids, layout)
+                                    second = snapshot(address, read, self.base, self.target_cids, layout)
+                                    if first != second:
+                                        blocked.add(second['api_conversation_id'])
+                                        raise CandidateRejected('changed_on_reread', first['api_conversation_id'])
+                                    candidates.append({**first, 'object_address': hex(address)})
+                                except CandidateRejected as error:
+                                    rejected[str(error)] += 1
+                                    if error.cid:
+                                        blocked.add(error.cid)
+                                    if first:
+                                        blocked.add(first['api_conversation_id'])
+                            pos = raw.find(needle, pos+1)
+                        if advance_to is not None:
+                            offset = advance_to
+                            continue
+                        if offset+count >= size:
+                            break
+                        offset += count-7
+                    if incomplete:
                         break
-                    offset += count-7
-            if read(self.base+layout.conversation_vtable_rva, 8) != expected:
-                raise ScanIncomplete('live_vtable_changed')
-            if not incomplete and time.monotonic() < deadline:
-                self.summary['scan_completed'] = True
+                if read(self.base+layout.conversation_vtable_rva, 8) != expected:
+                    raise ScanIncomplete('live_vtable_changed')
+                if not incomplete and time.monotonic() < deadline:
+                    self.summary['scan_completed'] = True
+                    break
         except ScanIncomplete as error:
             rejected[str(error)] += 1
         except CandidateRejected as error:
