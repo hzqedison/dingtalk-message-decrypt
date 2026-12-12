@@ -58,6 +58,9 @@ def parser():
     p.add_argument('--kind', choices=['all', 'direct', 'group'])
     p.add_argument('--resume', action='store_true')
     p.add_argument('--read-policy-store', help='Shared SQLite denial store for this verified account scope; prevents new batches from retrying restricted conversations')
+    p.add_argument('--cache-db', help='Shared SQLite resolution cache path for this verified account scope (no keys stored)')
+    p.add_argument('--workers', type=int, default=1, help='Concurrent conversation fetch workers (default 1)')
+    p.add_argument('--decrypt-workers', type=int, default=1, help='Concurrent Stage-1 SafeChat/metadata CLI workers (default 1)')
     return p
 
 
@@ -77,8 +80,10 @@ def target_conversations(rows):
 
 def execute(args):
     root = Path(args.out).resolve()
-    if args.decrypt_limit < 0 or (args.days is not None and args.days <= 0):
-        raise ValueError('Invalid negative limit or nonpositive days')
+    workers = getattr(args, 'workers', 1)
+    decrypt_workers = getattr(args, 'decrypt_workers', 1)
+    if args.decrypt_limit < 0 or (args.days is not None and args.days <= 0) or workers < 1 or decrypt_workers < 1:
+        raise ValueError('Invalid negative limit, nonpositive days, or worker count')
     if args.known_policy_disabled and args.server == 'retry':
         raise ValueError('Choose either known disabled policy or explicit server retry')
     if args.days is not None and (args.start or args.resume):
@@ -88,10 +93,16 @@ def execute(args):
     policy_path = getattr(args, 'read_policy_store', None)
     if policy_path and (args.input or args.scope == 'output-local'):
         raise ValueError('Shared read policy requires live fetching and an explicit verified account scope')
+    cache_db_arg = getattr(args, 'cache_db', None)
+    if cache_db_arg and args.scope == 'output-local':
+        raise ValueError('Shared cache database requires an explicit verified account scope')
+    cache_db_path = Path(cache_db_arg).resolve() if cache_db_arg else (root / 'resolution_cache.sqlite3')
     for path in args.input:
         resolved = Path(path).resolve()
         if resolved == root or resolved in root.parents or root in resolved.parents:
             raise ValueError('Keep input snapshots and the output directory separate')
+        if cache_db_arg and (cache_db_path == resolved or resolved in cache_db_path.parents):
+            raise ValueError('Keep input snapshots and shared cache database separate')
     with output_lock(root), ExitStack() as resources:
         policy_store = None
         if policy_path:
@@ -115,12 +126,12 @@ def execute(args):
                     start = (datetime.fromisoformat(end) - timedelta(days=args.days or 7)).isoformat(timespec='seconds')
             snapshot, fetch = fetch_snapshot(root / 'fetch', start, end,
                 conversation_ids=args.conversation_id, kind=kind or 'all', resume=args.resume,
-                policy_store=policy_store)
+                policy_store=policy_store, workers=workers)
             inputs = [snapshot]
         else:
             load_inputs(inputs)
         if args.known_policy_disabled:
-            cache = Cache(root / 'resolution_cache.sqlite3', args.scope)
+            cache = Cache(cache_db_path, args.scope)
             try:
                 cache.set_disabled('CRYPTO_DISABLED')
             finally:
@@ -130,11 +141,11 @@ def execute(args):
             from native_decryptor import NativeDecryptor
             rows, _ = load_inputs(inputs)
             target_cids = target_conversations(rows)
-            local = NativeDecryptor(root/'tmpdec-local',run_cli,limit=args.decrypt_limit,target_cids=target_cids)
+            local = NativeDecryptor(root/'tmpdec-local',run_cli,limit=args.decrypt_limit,target_cids=target_cids,decrypt_workers=decrypt_workers)
         try:
             report = resolve_batch(inputs, root, scope=args.scope, server=args.server,
                 client_indexes=args.client_index, decrypt_limit=args.decrypt_limit, fetch_report=fetch,
-                local_decryptor=local)
+                local_decryptor=local, cache_db=cache_db_path)
         finally:
             if local is not None:
                 local.close()

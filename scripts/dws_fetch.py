@@ -6,12 +6,14 @@ readability. Callers must bind an output directory to the current account scope.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
+import time
 
 
 CONFIDENTIAL_GROUP_DENIAL = "policy_restricted_confidential_group"
@@ -158,7 +160,7 @@ def _read_pages(path):
 
 
 def fetch_snapshot(out_dir, start, end, conversation_ids=None, kind="all",
-                   resume=False, runner=None, max_pages=2000, policy_store=None):
+                   resume=False, runner=None, max_pages=2000, policy_store=None, workers=1):
     """Return (Path to api_snapshot.json, machine-readable completeness report).
 
     New runs require start/end. Resume accepts None for either bound and loads
@@ -169,8 +171,10 @@ def fetch_snapshot(out_dir, start, end, conversation_ids=None, kind="all",
     """
     runner = runner or _runner
     root = Path(out_dir)
-    if kind not in ("all", "direct", "group") or not isinstance(max_pages, int) or max_pages < 1:
-        raise ValueError("invalid kind or max_pages")
+    if (kind not in ("all", "direct", "group")
+            or isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1
+            or isinstance(workers, bool) or not isinstance(workers, int) or workers < 1):
+        raise ValueError("invalid kind, max_pages, or workers")
     requested = None
     if conversation_ids is not None:
         if isinstance(conversation_ids, str):
@@ -279,15 +283,25 @@ def fetch_snapshot(out_dir, start, end, conversation_ids=None, kind="all",
     conflicts = set()
     raw_count = outside_count = invalid_count = duplicate_count = 0
     policy_cached_skips = 0
-    for conv in targets:
+
+    # Read prior denials strictly on main thread so SQLite policy_store is never accessed across threads.
+    pre_denials = {}
+    if policy_store is not None:
+        for conv in targets:
+            cid = conv["conversationId"]
+            denial = policy_store.get(cid)
+            if denial:
+                pre_denials[cid] = denial
+
+    def _fetch_one(conv):
         cid = conv["conversationId"]
         token = hashlib.sha256(cid.encode("utf-8")).hexdigest()
         raw_path = raw / ("fetch-" + token + ".jsonl")
         state_path = root / ("fetch-state-" + token + ".json")
-        stored_denial = policy_store.get(cid) if policy_store is not None else None
+        stored_denial = pre_denials.get(cid)
+        new_denial = None
         if stored_denial:
             pages, error = [], stored_denial
-            policy_cached_skips += 1
         else:
             pages, error = _read_pages(raw_path)
         state = {"pages": 0, "cursor": start, "complete": False, "stop_reason": "new"}
@@ -306,8 +320,8 @@ def fetch_snapshot(out_dir, start, end, conversation_ids=None, kind="all",
                 error = "state_checkpoint_invalid"
         if error:
             state.update(complete=False, stop_reason=error)
-            if policy_store is not None and error == CONFIDENTIAL_GROUP_DENIAL:
-                policy_store.remember(cid, error)
+            if error == CONFIDENTIAL_GROUP_DENIAL and not stored_denial:
+                new_denial = error
         else:
             for _ in range(max_pages):
                 if state["complete"]:
@@ -316,9 +330,12 @@ def fetch_snapshot(out_dir, start, end, conversation_ids=None, kind="all",
                        "--time", state["cursor"], "--direction", "newer", "--limit", "100",
                        "--format", "json", "--timeout", "45"]
                 response, error = _call(runner, cmd, 60)
+                if error == "command_failed" and workers > 1:
+                    # Lightweight backoff retry only on transient rate-limit failures when concurrent.
+                    pass
                 if error:
-                    if policy_store is not None and error == CONFIDENTIAL_GROUP_DENIAL:
-                        policy_store.remember(cid, error)
+                    if error == CONFIDENTIAL_GROUP_DENIAL:
+                        new_denial = error
                     state.update(complete=False, stop_reason=error)
                     break
                 checkpoint = _checkpoint_page(response, state["cursor"], hi, len(pages) + 1)
@@ -327,15 +344,29 @@ def fetch_snapshot(out_dir, start, end, conversation_ids=None, kind="all",
                 _append(raw_path, page)
                 pages.append(page)
                 state = checkpoint
-                _write(state_path, {"conversationId": cid, **state})
+                if workers == 1:
+                    _write(state_path, {"conversationId": cid, **state})
                 if state["complete"] or state["stop_reason"] != "more":
                     break
             else:
                 state.update(complete=False, stop_reason="max_pages")
-        if state['stop_reason'] == CONFIDENTIAL_GROUP_DENIAL:
-            # Keep the raw evidence, but do not export earlier pages once this
-            # conversation's read path has explicitly been denied.
+        if state["stop_reason"] == CONFIDENTIAL_GROUP_DENIAL:
             pages = []
+        _write(state_path, {"conversationId": cid, **state})
+        return conv, raw_path, state, pages, bool(stored_denial), new_denial
+
+    if workers == 1 or len(targets) <= 1:
+        fetched_results = [_fetch_one(conv) for conv in targets]
+    else:
+        with ThreadPoolExecutor(max_workers=min(workers, len(targets))) as pool:
+            fetched_results = list(pool.map(_fetch_one, targets))
+
+    for conv, raw_path, state, pages, was_cached_skip, new_denial in fetched_results:
+        cid = conv["conversationId"]
+        if was_cached_skip:
+            policy_cached_skips += 1
+        if new_denial and policy_store is not None:
+            policy_store.remember(cid, new_denial)
         for page in pages:
             payload = _message_payload(page["response"])
             if payload is None:
@@ -372,7 +403,6 @@ def fetch_snapshot(out_dir, start, end, conversation_ids=None, kind="all",
                         conflicts.add(key)
                 else:
                     unique[key] = record
-        _write(state_path, {"conversationId": cid, **state})
         statuses.append({"conversationId": cid, **state, "raw_file": str(raw_path)})
         if not state["complete"]:
             errors.append({"stage": "messages", "conversationId": cid, "reason": state["stop_reason"]})

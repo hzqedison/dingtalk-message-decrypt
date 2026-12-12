@@ -200,6 +200,7 @@ def run_cli(command, timeout=90, cwd=None):
 
 class Cache:
     def __init__(self, path, scope):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path)
         self.scope = scope
         self.blocked_legacy = set()
@@ -400,9 +401,10 @@ def migrate_local_results(path, cache, current):
 
 
 def resolve_batch(input_paths, out_dir, scope='output-local', server='auto', client_indexes=(), runner=run_cli,
-                  decrypt_limit=0, fetch_report=None, local_decryptor=None):
+                  decrypt_limit=0, fetch_report=None, local_decryptor=None, cache_db=None):
     out = Path(out_dir)
     out.mkdir(parents=True,exist_ok=True)
+    cache_path = Path(cache_db) if cache_db is not None else (out / 'resolution_cache.sqlite3')
     manifest = out/'resolution_manifest.json'
     previous_manifest = manifest.exists()
     if manifest.exists() and json.loads(manifest.read_text(encoding='utf-8'))['scope'] != scope:
@@ -433,9 +435,44 @@ def resolve_batch(input_paths, out_dir, scope='output-local', server='auto', cli
             unique[key]=variants[0]
     client = load_client_index(client_indexes)
     memo = {}
-    cache = Cache(out/'resolution_cache.sqlite3',scope)
+    cache = Cache(cache_path, scope)
     migrated_local = migrate_local_results(out/'resolved.jsonl', cache, unique) if previous_manifest else 0
     decryptor = FullDecryptor(cache,out/'tmpdec',server,runner,decrypt_limit)
+
+    def _collect_uncached_candidates():
+        candidates = []
+        seen_keys = set()
+
+        def _maybe_add(target_row, target_cid, target_mid):
+            value = body_of(target_row)
+            cipher = cipher_of(value)
+            if not cipher:
+                return
+            try:
+                identity = message_identity(target_row)
+            except ValueError:
+                return
+            if client.get((target_cid, target_mid, sha(cipher))):
+                return
+            if cache.get_result(target_cid, cipher, identity) is not None:
+                return
+            if not identity and cache.get(target_cid, cipher) is not None:
+                return
+            ck = (target_cid, cipher, identity_key(identity))
+            if ck in seen_keys:
+                return
+            seen_keys.add(ck)
+            candidates.append((target_row, target_cid, target_mid, cipher))
+
+        for (cid, mid), row in unique.items():
+            _maybe_add(row, cid, mid)
+            quote = row.get('quotedMessage')
+            if isinstance(quote, dict) and quote:
+                qid = str(quote.get('openMessageId') or quote.get('messageId') or '')
+                qcid = quote.get('openConversationId') or quote.get('conversationId') or cid
+                if isinstance(qcid, str) and qcid and qid:
+                    _maybe_add(quote, qcid, qid)
+        return candidates
 
     def resolve(row, cid, mid):
         value=body_of(row)
@@ -476,6 +513,15 @@ def resolve_batch(input_paths, out_dir, scope='output-local', server='auto', cli
                    conflicting_messages=len(conflicts),unidentified_rows=unidentified)
     resolved, readable, unresolved = [], [], list(conflicts)
     try:
+        dw = getattr(local_decryptor, 'decrypt_workers', 1) if local_decryptor is not None else 1
+        if (
+            local_decryptor is not None
+            and isinstance(dw, int)
+            and not isinstance(dw, bool)
+            and dw > 1
+            and (server == 'off' or cache.disabled())
+        ):
+            local_decryptor.prefetch_batch(_collect_uncached_candidates())
         body_results={key:resolve(row,*key) for key,row in unique.items()}
         for (cid,mid),row in unique.items():
             result=body_results[(cid,mid)]
@@ -531,6 +577,7 @@ def resolve_batch(input_paths, out_dir, scope='output-local', server='auto', cli
         report={'schema_version':4,'scope':scope,'counts':dict(counts),'input_sources':sources,
                 'decrypt_calls':decryptor.calls,'server_stop_reason':cache.disabled() or decryptor.halted,
                 'migrated_local_cache_entries':migrated_local,
+                'cache_db':str(cache_path),
                 'local_crypto':local_decryptor.summary() if local_decryptor is not None else {'status':'off'},
                 'fetch':fetch_report,'input_fetch_completeness':'unknown' if fetch_report is None else 'complete' if not incomplete_fetch else 'partial',
                 'resolution_complete_for_supplied_records':not unresolved and not unidentified,

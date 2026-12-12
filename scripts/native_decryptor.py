@@ -3,6 +3,7 @@
 No model calls. Conversation metadata is fetched once per CID; one exact
 enterprise/version key is used, never trial-decrypting across enterprises.
 """
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from datetime import datetime, timezone
 import re
@@ -16,7 +17,7 @@ from client_compatibility import ClientCompatibilityError
 
 class NativeDecryptor:
     def __init__(self, out, runner, provider_factory=None, limit=0,
-                 target_cids=None, conversation_provider_factory=None):
+                 target_cids=None, conversation_provider_factory=None, decrypt_workers=1):
         self.out, self.runner, self.limit = Path(out), runner, limit
         self.provider_factory = provider_factory
         self.provider = None
@@ -33,6 +34,10 @@ class NativeDecryptor:
         self.version_checked = False
         self.dependencies = None
         self.client_compatibility = None
+        if isinstance(decrypt_workers, bool) or not isinstance(decrypt_workers, int) or decrypt_workers < 1:
+            raise ValueError('decrypt_workers must be a positive integer')
+        self.decrypt_workers = decrypt_workers
+        self._prefetched_safechat = {}
 
     def check_dependencies(self):
         if self.dependencies is None:
@@ -83,6 +88,121 @@ class NativeDecryptor:
             self.halted = 'local_key_provider_unavailable'
             return False
 
+    def _fetch_group_conversation_info(self, cid):
+        """Stateless CLI query for group corpId; safe for Stage-1 worker threads."""
+        rc, stdout, _ = self.runner(
+            ['dws', 'chat', 'conversation-info', '--conversation-id', cid, '--format', 'json'],
+            timeout=30,
+        )
+        response = strict_json(stdout)
+        info = response['result']['conversationInfo']
+        if rc or response.get('success') is not True or info.get('openConversationId') != cid:
+            raise ValueError('Conversation identity mismatch')
+        corp = info.get('corpId')
+        if info.get('singleChat') is False and isinstance(corp, str) and re.fullmatch(r'ding[0-9a-zA-Z]+', corp):
+            evidence = {
+                'conversation_id': cid,
+                'enterprise': corp,
+                'fetched_utc': datetime.now(timezone.utc).isoformat(),
+                'response_sha256': sha(stdout),
+                'identity_basis': 'official_group_conversation_info',
+                'history_enterprise_stability_verified': False,
+            }
+            return 'group', corp, evidence
+        return 'needs_native', None, None
+
+    def prefetch_batch(self, candidates):
+        """Two-stage decoupled prefetch: Stage 1 concurrent stateless CLI only, Stage 2 main thread."""
+        if self.decrypt_workers <= 1 or not candidates:
+            return {'prefetched_metadata': 0, 'prefetched_safechat': 0}
+        if not self.initialize():
+            return {'prefetched_metadata': 0, 'prefetched_safechat': 0}
+
+        # Stage 1a: unique CIDs needing official conversation-info
+        meta_cids = []
+        seen_meta = set()
+        unique_ciphers = []
+        seen_ciphers = set()
+        for row, cid, _mid, cipher in candidates:
+            extension = unpack(row.get('extension', {}))
+            if not isinstance(extension, dict):
+                continue
+            has_explicit_corp = any(key in obj for obj in (row, extension) for key in ('corpId', 'corp_id', 'enterprise'))
+            has_oid = 'oid' in extension or 'oid' in row
+            if not has_oid and not has_explicit_corp and cid not in self.conversations and cid not in seen_meta:
+                seen_meta.add(cid)
+                meta_cids.append(cid)
+            if cipher and cipher not in self._prefetched_safechat and cipher not in seen_ciphers:
+                seen_ciphers.add(cipher)
+                unique_ciphers.append(cipher)
+
+        if self.limit:
+            remaining = max(0, self.limit - self.calls)
+            unique_ciphers = unique_ciphers[:remaining]
+
+        prefetched_meta = 0
+        if meta_cids:
+            def _meta_task(target_cid):
+                try:
+                    kind, corp, evidence = self._fetch_group_conversation_info(target_cid)
+                    return target_cid, kind, corp, evidence
+                except (KeyError, TypeError, ValueError, OSError, RuntimeError):
+                    return target_cid, 'error', None, None
+
+            with ThreadPoolExecutor(max_workers=min(self.decrypt_workers, len(meta_cids))) as pool:
+                meta_results = list(pool.map(_meta_task, meta_cids))
+
+            # Merge metadata results strictly on main thread
+            for target_cid, kind, corp, evidence in meta_results:
+                self.metadata_calls += 1
+                if kind == 'group':
+                    self.conversations[target_cid] = corp
+                    self.conversation_evidence[target_cid] = evidence
+                    prefetched_meta += 1
+                elif kind == 'error':
+                    self.conversations[target_cid] = None
+                    self.conversation_errors[target_cid] = 'conversation_metadata_unavailable'
+                # 'needs_native' intentionally left uncached so main-thread Stage 2 handles ConversationIdentityProvider
+
+        prefetched_sc = 0
+        if unique_ciphers:
+            self.out.mkdir(parents=True, exist_ok=True)
+
+            def _safechat_task(item):
+                idx, cipher_text = item
+                tmp_file = self.out / f"cipher-{idx}-{sha(cipher_text)[:8]}.txt"
+                try:
+                    tmp_file.write_text(cipher_text, encoding='utf-8')
+                    rc, output, _ = self.runner(
+                        ['dws', 'chat', 'crypto', 'decrypt', '--layer', 'safechat', '--file', tmp_file.name, '--format', 'json'],
+                        timeout=45,
+                        cwd=str(self.out.resolve()),
+                    )
+                    payload = strict_json(output)
+                    if rc or not isinstance(payload, dict) or payload.get('ok') is not True:
+                        return cipher_text, False, None
+                    return cipher_text, True, payload.get('plaintext')
+                except (OSError, ValueError, TypeError, RuntimeError):
+                    return cipher_text, False, None
+                finally:
+                    try:
+                        tmp_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+            with ThreadPoolExecutor(max_workers=min(self.decrypt_workers, len(unique_ciphers))) as pool:
+                sc_results = list(pool.map(_safechat_task, enumerate(unique_ciphers)))
+
+            for cipher_text, ok, inner in sc_results:
+                self.calls += 1
+                if ok:
+                    self._prefetched_safechat[cipher_text] = inner
+                    prefetched_sc += 1
+                else:
+                    self._prefetched_safechat[cipher_text] = None
+
+        return {'prefetched_metadata': prefetched_meta, 'prefetched_safechat': prefetched_sc}
+
     def conversation_enterprise(self, cid):
         if cid not in self.conversations:
             # Negative-cache this CID before I/O: a failed request must not be
@@ -90,17 +210,10 @@ class NativeDecryptor:
             self.conversations[cid] = None
             self.metadata_calls += 1
             try:
-                rc, stdout, _ = self.runner(['dws','chat','conversation-info','--conversation-id',cid,'--format','json'],timeout=30)
-                response = strict_json(stdout)
-                info = response['result']['conversationInfo']
-                if rc or response.get('success') is not True or info.get('openConversationId') != cid:
-                    raise ValueError('Conversation identity mismatch')
-                corp = info.get('corpId')
-                if info.get('singleChat') is False and isinstance(corp,str) and re.fullmatch(r'ding[0-9a-zA-Z]+',corp):
+                kind, corp, evidence = self._fetch_group_conversation_info(cid)
+                if kind == 'group':
                     self.conversations[cid] = corp
-                    self.conversation_evidence[cid] = {'conversation_id':cid,'enterprise':corp,
-                        'fetched_utc':datetime.now(timezone.utc).isoformat(),'response_sha256':sha(stdout),
-                        'identity_basis':'official_group_conversation_info','history_enterprise_stability_verified':False}
+                    self.conversation_evidence[cid] = evidence
                 else:
                     self.conversations[cid] = self.native_conversation_enterprise(cid)
             except (KeyError,TypeError,ValueError,OSError,RuntimeError):
@@ -179,17 +292,25 @@ class NativeDecryptor:
             if not corp:
                 return {'status':'unresolved','reason':'local_enterprise_identity_unavailable'}
             stage = 'safechat_input'
-            self.out.mkdir(parents=True,exist_ok=True)
-            file = self.out/'cipher.txt'
-            file.write_text(cipher,encoding='utf-8')
-            self.calls += 1
-            stage = 'safechat_call'
-            rc, output, _ = self.runner(['dws','chat','crypto','decrypt','--layer','safechat','--file',file.name,'--format','json'],timeout=45,cwd=str(self.out.resolve()))
-            payload = strict_json(output)
-            if rc or not isinstance(payload,dict) or payload.get('ok') is not True:
-                self.halted = 'safechat_intermediate_failed'
-                return {'status':'unresolved','reason':self.halted}
-            inner = payload.get('plaintext')
+            if cipher in self._prefetched_safechat:
+                inner = self._prefetched_safechat[cipher]
+                if inner is None:
+                    self.halted = 'safechat_intermediate_failed'
+                    return {'status':'unresolved','reason':self.halted}
+            else:
+                if self.limit and self.calls >= self.limit:
+                    return {'status':'unresolved','reason':'local_decrypt_limit'}
+                self.out.mkdir(parents=True,exist_ok=True)
+                file = self.out/'cipher.txt'
+                file.write_text(cipher,encoding='utf-8')
+                self.calls += 1
+                stage = 'safechat_call'
+                rc, output, _ = self.runner(['dws','chat','crypto','decrypt','--layer','safechat','--file',file.name,'--format','json'],timeout=45,cwd=str(self.out.resolve()))
+                payload = strict_json(output)
+                if rc or not isinstance(payload,dict) or payload.get('ok') is not True:
+                    self.halted = 'safechat_intermediate_failed'
+                    return {'status':'unresolved','reason':self.halted}
+                inner = payload.get('plaintext')
             stage = 'envelope_validation'
             envelope = parse_envelope(inner)
             stage = 'key_lookup_or_unwrap'
