@@ -9,6 +9,7 @@ import base64
 import binascii
 import hashlib
 import re
+import struct
 
 
 @dataclass(frozen=True)
@@ -78,16 +79,8 @@ def parse_envelope(text: str) -> DingEnvelope:
     return DingEnvelope(int(match[1]), version, raw[:16], raw[16:])
 
 
-def decrypt_envelope(text: str, key: bytes, *, expected_version: int,
-                     padded: bool = True) -> bytes:
-    """Decrypt with an explicit version-bound key; never infer or search for keys.
-
-    Strict PKCS#7 validation intentionally rejects more data than the observed
-    native remover, which only tests the final byte. The native encryption path
-    emits standard PKCS#7. Padding validity alone does not authenticate content.
-    Set padded=False only for a known-answer raw CBC test, not batch messages.
-    """
-    envelope = parse_envelope(text)
+def _decrypt_cbc(envelope: DingEnvelope, key: bytes, *, expected_version: int,
+                 padded: bool = True) -> bytes:
     if envelope.key_version != expected_version:
         raise ValueError('Envelope/key version mismatch')
     required = {1: 16, 2: 32}[envelope.crypto_type]
@@ -98,3 +91,34 @@ def decrypt_envelope(text: str, key: bytes, *, expected_version: int,
     if padded:
         result = _unpad_strict(result)
     return result
+
+
+def decrypt_envelope(text: str, key: bytes, *, expected_version: int,
+                     padded: bool = True) -> bytes:
+    """Decrypt with an explicit version-bound key; never infer or search for keys.
+
+    Strict PKCS#7 validation intentionally rejects more data than the observed
+    native remover, which only tests the final byte. The native encryption path
+    emits standard PKCS#7. Padding validity alone does not authenticate content.
+    Set padded=False only for a known-answer raw CBC test, not batch messages.
+    """
+    return _decrypt_cbc(parse_envelope(text), key, expected_version=expected_version, padded=padded)
+
+
+def parse_binary_envelope(data: bytes) -> DingEnvelope:
+    """Parse an 8-byte BE header + 16-byte IV + AES-CBC payload from a DingTalk encrypted file."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 40 or (len(data) - 8) % 16:
+        raise ValueError('Expected 8-byte header, 16-byte IV, and nonempty AES blocks')
+    raw = bytes(data)
+    crypto_type, key_version = struct.unpack_from('>II', raw, 0)
+    if crypto_type not in (1, 2):
+        raise ValueError('Unsupported body crypto type')
+    if not 1 <= key_version <= 0x7fffffff:
+        raise ValueError('Key version exceeds signed 32-bit range')
+    return DingEnvelope(crypto_type, key_version, raw[8:24], raw[24:])
+
+
+def decrypt_binary_envelope(data: bytes, key: bytes, *, expected_version: int,
+                            padded: bool = True) -> bytes:
+    """Decrypt a binary DING file payload with an explicit version-bound enterprise key."""
+    return _decrypt_cbc(parse_binary_envelope(data), key, expected_version=expected_version, padded=padded)

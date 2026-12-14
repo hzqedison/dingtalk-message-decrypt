@@ -64,6 +64,17 @@ python <skill>/scripts/dws_decrypt.py --conversation-id <cid> --start "2026-10-0
 `resolved.jsonl` 是输出包装记录，不能直接作为原始 `--input`；误传时返回
 `resolved_output_not_raw_input`，不生成零行完成摘要。应使用原始快照，或在独立输入文件中显式提取每条 `original`。
 
+## 加密群文件附件解密（SafeChat + DING 双层）
+
+对于通过 `dws chat +messages-resource-download` 或 `dws drive +download` 落盘、魔数为 `f6 f1` 的加密群文件/钉盘附件，可运行 `scripts/file_decrypt.py` 本地解包并解密：
+
+```text
+python <skill>/scripts/file_decrypt.py --input <加密文件> --output <明文输出路径> --corp-id <ding...>
+```
+
+- 需已登录且版本匹配的 Windows 钉钉客户端及本机 `SafetyFiles` 缓存（按 `corp_id` 与版本定向解密，不遍历猜企业 key）；密钥只在内存使用，不落盘、不打印。
+- 如传入已是明文的文件（PDF/PNG/JPEG/GIF/WEBP/ZIP），会安全直通输出并标记 `status="already_plaintext"`；已存在目标默认不覆盖（需显式 `--overwrite`）。
+
 ## 维护
 
 调用方接入与解密适配统一在本仓库维护。出现模式日志不符、包装输出误作输入、
