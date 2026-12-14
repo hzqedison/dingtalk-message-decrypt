@@ -18,75 +18,176 @@ import tempfile
 from ding_codec import decrypt_binary_envelope, parse_binary_envelope
 
 SAFECHAT_MAGIC = b"\xf6\xf1"
+DEFAULT_MAX_BYTES = 512 * 1024 * 1024
 CORP_RE = re.compile(r"^ding[0-9a-zA-Z]+$")
-PLAINTEXT_FORMATS = frozenset({"pdf", "png", "jpeg", "gif", "webp", "zip_office"})
+PLAINTEXT_FORMATS = frozenset({
+    "pdf", "png", "jpeg", "gif", "webp", "zip_office",
+    "rar", "gzip", "7z", "ole2_office", "mp4", "utf8_text",
+})
 
 
-def detect_file_format(head: bytes, size: int) -> str:
-    """Identify plaintext media formats, SafeChat container (f6 f1), or binary DING envelope."""
+class FileDecryptError(RuntimeError):
+    """Structured fail-closed error for DingTalk encrypted file operations."""
+
+    def __init__(self, code: str, stage: str, message: str, hint: str = ""):
+        super().__init__(message)
+        self.code = code
+        self.stage = stage
+        self.hint = hint
+
+    def to_dict(self) -> dict:
+        payload = {
+            "ok": False,
+            "error_code": self.code,
+            "stage": self.stage,
+            "error": str(self),
+        }
+        if self.hint:
+            payload["hint"] = self.hint
+        return payload
+
+
+def _is_utf8_text(sample: bytes) -> bool:
+    if not sample or b"\x00" in sample:
+        return False
+    chunk = sample[:4096]
+    text = None
+    for trim in range(4):
+        piece = chunk if trim == 0 else chunk[:-trim]
+        if not piece:
+            return False
+        try:
+            text = piece.decode("utf-8", errors="strict")
+            break
+        except UnicodeDecodeError as exc:
+            # Allow a trailing incomplete multi-byte UTF-8 sequence when sliced at 4096 bytes.
+            if len(sample) > 4096 and exc.start >= len(chunk) - 3:
+                continue
+            return False
+    if not text:
+        return False
+    printable = sum(1 for ch in text if ch.isprintable() or ch in "\r\n\t")
+    return (printable / len(text)) >= 0.85
+
+
+def detect_file_format(sample: bytes, size: int) -> str:
+    """Identify plaintext media/archive/text formats, SafeChat container (f6 f1), or binary DING envelope."""
     if size == 0:
         return "empty"
-    if head.startswith(b"%PDF-"):
+    if sample.startswith(b"%PDF-"):
         return "pdf"
-    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+    if sample.startswith(b"\x89PNG\r\n\x1a\n"):
         return "png"
-    if head.startswith(b"\xff\xd8\xff"):
+    if sample.startswith(b"\xff\xd8\xff"):
         return "jpeg"
-    if head.startswith((b"GIF87a", b"GIF89a")):
+    if sample.startswith((b"GIF87a", b"GIF89a")):
         return "gif"
-    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+    if len(sample) >= 12 and sample[:4] == b"RIFF" and sample[8:12] == b"WEBP":
         return "webp"
-    if head.startswith(b"PK\x03\x04"):
+    if sample.startswith(b"PK\x03\x04"):
         return "zip_office"
-    if head.startswith(SAFECHAT_MAGIC):
+    if sample.startswith(b"Rar!\x1a\x07"):
+        return "rar"
+    if sample.startswith(b"\x1f\x8b"):
+        return "gzip"
+    if sample.startswith(b"7z\xbc\xaf\x27\x1c"):
+        return "7z"
+    if sample.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        return "ole2_office"
+    if len(sample) >= 8 and sample[4:8] == b"ftyp":
+        return "mp4"
+    if sample.startswith(SAFECHAT_MAGIC):
         return "safechat_encrypted"
-    if size >= 40 and (size - 8) % 16 == 0 and len(head) >= 8:
-        crypto_type, key_version = struct.unpack_from(">II", head, 0)
+    if size >= 40 and (size - 8) % 16 == 0 and len(sample) >= 8:
+        crypto_type, key_version = struct.unpack_from(">II", sample, 0)
         if crypto_type in (1, 2) and 1 <= key_version <= 0x7FFFFFFF:
             return "ding_binary_candidate"
+    if _is_utf8_text(sample):
+        return "utf8_text"
     return "unknown"
 
 
-def discover_safechat_dll(client_target: dict | None = None) -> Path:
-    """Locate safechat.dll alongside the running Windows DingTalk client."""
-    if client_target is None:
-        from client_bridge import discover_client
-        client_target, error = discover_client()
-        if error:
-            raise RuntimeError(error)
+def _common_safechat_dll_paths() -> list[Path]:
+    bases = []
+    for env_key in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            bases.append(Path(val))
     candidates = []
-    if client_target.get("dll"):
-        candidates.append(Path(client_target["dll"]).parent / "safechat.dll")
-    if client_target.get("exe"):
-        candidates.append(Path(client_target["exe"]).parent / "safechat.dll")
+    for base in bases:
+        for app_dir in ("DingDing", "DingTalk"):
+            for channel in ("current_new", "current"):
+                candidates.append(base / app_dir / "main" / channel / "safechat.dll")
+    return candidates
+
+
+def discover_safechat_dll(client_target: dict | None = None) -> Path:
+    """Locate safechat.dll alongside the running Windows DingTalk client or standard install paths."""
+    candidates: list[Path] = []
+    if client_target is None:
+        try:
+            from client_bridge import discover_client
+            client_target, _error = discover_client()
+        except Exception:
+            client_target = None
+    if client_target:
+        if client_target.get("dll"):
+            candidates.append(Path(client_target["dll"]).parent / "safechat.dll")
+        if client_target.get("exe"):
+            candidates.append(Path(client_target["exe"]).parent / "safechat.dll")
+    candidates.extend(_common_safechat_dll_paths())
     for candidate in candidates:
         if candidate.is_file():
             return candidate
-    raise FileNotFoundError("safechat_dll_not_found")
+    raise FileDecryptError(
+        "safechat_dll_not_found",
+        "safechat_discovery",
+        "Unable to locate safechat.dll from running DingTalk client or standard install directories",
+        hint="Start Windows DingTalk client or pass --dll explicitly.",
+    )
 
 
 def discover_safety_files(
     safety_dir: str | Path | None = None,
     my_id: str | None = None,
+    *,
+    appdata_dir: str | Path | None = None,
 ) -> tuple[Path, str]:
     """Locate the DingTalk local SafeChat SafetyFiles directory and user account ID."""
     if safety_dir is not None:
         target = Path(safety_dir)
         if not (target / "ahkey_256.store").is_file():
-            raise FileNotFoundError(f"ahkey_256.store not found in {target}")
+            raise FileDecryptError(
+                "safety_files_incomplete",
+                "safechat_discovery",
+                f"ahkey_256.store not found in {target}",
+            )
         resolved_id = my_id
         if not resolved_id:
             parent_name = target.parent.name
             if parent_name.endswith("_v2"):
                 resolved_id = parent_name[:-3]
         if not resolved_id:
-            raise ValueError("Unable to infer my_id; pass --my-id explicitly")
+            raise FileDecryptError(
+                "missing_my_id",
+                "safechat_discovery",
+                "Unable to infer my_id from SafetyFiles directory",
+                hint="Pass --my-id explicitly.",
+            )
         return target, resolved_id
 
-    appdata = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+    if appdata_dir is not None:
+        appdata = Path(appdata_dir)
+    else:
+        appdata = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
     dingtalk_dir = appdata / "DingTalk"
     if not dingtalk_dir.is_dir():
-        raise FileNotFoundError("DingTalk roaming profile directory not found")
+        raise FileDecryptError(
+            "dingtalk_roaming_not_found",
+            "safechat_discovery",
+            "DingTalk roaming profile directory not found",
+            hint="Ensure Windows DingTalk desktop client has logged in on this machine or pass --safety-dir.",
+        )
 
     matches: list[tuple[Path, str]] = []
     for candidate in sorted(dingtalk_dir.glob("*_v2/SafetyFiles")):
@@ -95,9 +196,19 @@ def discover_safety_files(
             if uid and (my_id is None or uid == my_id):
                 matches.append((candidate, uid))
     if not matches:
-        raise FileNotFoundError("safechat_safety_files_not_found")
+        raise FileDecryptError(
+            "safechat_safety_files_not_found",
+            "safechat_discovery",
+            "No DingTalk SafetyFiles directory with ahkey_256.store was found",
+            hint="Log in to Windows DingTalk desktop client or pass --safety-dir / --my-id.",
+        )
     if len(matches) != 1:
-        raise RuntimeError("ambiguous_safechat_safety_files; pass --safety-dir and --my-id")
+        raise FileDecryptError(
+            "ambiguous_safechat_safety_files",
+            "safechat_discovery",
+            "Multiple DingTalk SafetyFiles directories found",
+            hint="Pass --safety-dir and --my-id explicitly to select one account.",
+        )
     return matches[0]
 
 
@@ -117,7 +228,7 @@ class SafeChatSession:
 
     def __enter__(self) -> "SafeChatSession":
         if os.name != "nt":
-            raise RuntimeError("windows_client_required")
+            raise FileDecryptError("windows_client_required", "safechat_init", "Windows client required")
         self._tmpdir = tempfile.TemporaryDirectory(prefix="sc_")
         root = Path(self._tmpdir.name)
         safety_copy = root / "safety"
@@ -157,13 +268,17 @@ class SafeChatSession:
 
         rc = lib.init(str(safety_copy).encode("utf-8"), self.my_id.encode("utf-8"))
         if rc != 0:
-            raise RuntimeError(f"safechat_init_failed:{rc}")
+            raise FileDecryptError(
+                "safechat_init_failed",
+                "safechat_init",
+                f"safechat_init_failed:{rc}",
+            )
         self._lib = lib
         return self
 
     def decrypt(self, corp_id: str, src_bytes: bytes) -> bytes:
         if self._tmpdir is None or self._lib is None:
-            raise RuntimeError("SafeChatSession is not active")
+            raise FileDecryptError("safechat_session_inactive", "safechat_decrypt", "SafeChatSession is not active")
         self._counter += 1
         root = Path(self._tmpdir.name)
         in_path = root / f"in_{self._counter}.bin"
@@ -182,9 +297,18 @@ class SafeChatSession:
                 None,
             )
             if self._proxy_called:
-                raise RuntimeError("safechat_key_not_cached")
+                raise FileDecryptError(
+                    "safechat_key_not_cached",
+                    "safechat_decrypt",
+                    "safechat_key_not_cached",
+                    hint="Ensure the target corp_id is cached in SafetyFiles or open the file once in DingTalk client.",
+                )
             if rc != 0 or not out_path.is_file():
-                raise RuntimeError(f"safechat_decrypt_failed:{rc}")
+                raise FileDecryptError(
+                    "safechat_decrypt_failed",
+                    "safechat_decrypt",
+                    f"safechat_decrypt_failed:{rc}",
+                )
             return out_path.read_bytes()
         finally:
             in_path.unlink(missing_ok=True)
@@ -203,9 +327,13 @@ class SafeChatSession:
 
 def _write_atomic(dest: Path, data: bytes) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f".{dest.name}.tmp")
-    tmp.write_bytes(data)
-    tmp.replace(dest)
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def decrypt_file(
@@ -219,23 +347,32 @@ def decrypt_file(
     key_provider_factory=None,
     safechat_decrypt_fn=None,
     overwrite: bool = False,
+    max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> dict:
     """Decrypt a DingTalk encrypted attachment (SafeChat outer layer and/or DING binary layer)."""
     if not isinstance(corp_id, str) or not CORP_RE.fullmatch(corp_id):
-        raise ValueError("Invalid corp_id; expected ding<alnum>")
+        raise FileDecryptError("invalid_corp_id", "input", "Invalid corp_id; expected ding<alnum>")
 
     src = Path(src_path)
     out = Path(out_path)
     if not src.is_file():
-        raise FileNotFoundError(f"Input file not found: {src}")
+        raise FileDecryptError("input_not_found", "input", f"Input file not found: {src}")
     if out.exists() and not overwrite:
-        raise FileExistsError(f"Output already exists: {out}")
+        raise FileDecryptError("output_exists", "input", f"Output already exists: {out}")
+    size = src.stat().st_size
+    if size > max_bytes:
+        raise FileDecryptError(
+            "input_too_large",
+            "input",
+            f"Input file exceeds max_bytes limit ({size} > {max_bytes})",
+        )
 
     raw = src.read_bytes()
     input_sha256 = hashlib.sha256(raw).hexdigest()
-    input_format = detect_file_format(raw[:16], len(raw))
+    input_format = detect_file_format(raw[:4096], len(raw))
 
     if input_format in PLAINTEXT_FORMATS:
+        warning = "pdf_missing_eof" if (input_format == "pdf" and b"%%EOF" not in raw[-1024:]) else None
         _write_atomic(out, raw)
         return {
             "ok": True,
@@ -249,11 +386,12 @@ def decrypt_file(
             "input_size": len(raw),
             "output_size": len(raw),
             "detected_format": input_format,
+            "integrity_warning": warning,
             "output_path": str(out),
         }
 
     if input_format == "empty":
-        raise ValueError("Input file is empty")
+        raise FileDecryptError("empty_input", "input", "Input file is empty")
 
     working = raw
     layers: list[str] = []
@@ -264,10 +402,11 @@ def decrypt_file(
             working = safechat_decrypt_fn(corp_id, working)
         else:
             if dll_path is None:
-                from client_bridge import discover_client
-                client_target, error = discover_client()
-                if error:
-                    raise RuntimeError(error)
+                try:
+                    from client_bridge import discover_client
+                    client_target, _ = discover_client()
+                except Exception:
+                    client_target = None
                 resolved_dll = discover_safechat_dll(client_target)
             else:
                 resolved_dll = Path(dll_path)
@@ -278,7 +417,7 @@ def decrypt_file(
 
     crypto_type = None
     key_version = None
-    next_format = detect_file_format(working[:16], len(working))
+    next_format = detect_file_format(working[:4096], len(working))
     if next_format == "ding_binary_candidate":
         envelope = parse_binary_envelope(working)
         crypto_type = envelope.crypto_type
@@ -291,7 +430,12 @@ def decrypt_file(
                 from client_bridge import discover_client
                 client_target, error = discover_client()
                 if error:
-                    raise RuntimeError(error)
+                    raise FileDecryptError(
+                        error,
+                        "ding_key_lookup",
+                        f"DingTalk client unavailable for DING key lookup: {error}",
+                        hint="Ensure Windows DingTalk desktop client is running and logged in.",
+                    )
             provider_cm = WindowsDingKeyProvider(client_target)
 
         if not hasattr(provider_cm, "__enter__"):
@@ -301,15 +445,28 @@ def decrypt_file(
             with provider_cm as provider:
                 key = provider.get_key_for_enterprise(corp_id, key_version, crypto_type)
                 working = decrypt_binary_envelope(working, key, expected_version=key_version)
+        except FileDecryptError:
+            raise
+        except Exception as exc:
+            raise FileDecryptError(
+                "ding_decrypt_failed",
+                "ding_decrypt",
+                str(exc),
+            ) from exc
         finally:
             if key is not None:
                 del key
         layers.append("ding_binary")
 
     if not layers:
-        raise ValueError(f"Unsupported or unrecognized encrypted file format ({input_format})")
+        raise FileDecryptError(
+            "unsupported_format",
+            "format_detect",
+            f"Unsupported or unrecognized encrypted file format ({input_format})",
+        )
 
-    output_format = detect_file_format(working[:16], len(working))
+    output_format = detect_file_format(working[:4096], len(working))
+    warning = "pdf_missing_eof" if (output_format == "pdf" and b"%%EOF" not in working[-1024:]) else None
     _write_atomic(out, working)
     return {
         "ok": True,
@@ -323,6 +480,7 @@ def decrypt_file(
         "input_size": len(raw),
         "output_size": len(working),
         "detected_format": output_format,
+        "integrity_warning": warning,
         "output_path": str(out),
     }
 
@@ -347,8 +505,11 @@ def main(argv: list[str] | None = None) -> int:
             my_id=args.my_id,
             overwrite=args.overwrite,
         )
+    except FileDecryptError as exc:
+        print(json.dumps(exc.to_dict(), ensure_ascii=False))
+        return 1
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        print(json.dumps({"ok": False, "error_code": type(exc).__name__, "stage": "unknown", "error": str(exc)}, ensure_ascii=False))
         return 1
     print(json.dumps(report, ensure_ascii=False))
     return 0

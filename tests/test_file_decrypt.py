@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import struct
 import sys
@@ -11,7 +12,13 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from ding_codec import decrypt_binary_envelope, parse_binary_envelope
-from file_decrypt import decrypt_file, detect_file_format
+from file_decrypt import (
+    FileDecryptError,
+    decrypt_file,
+    detect_file_format,
+    discover_safety_files,
+    main as file_decrypt_main,
+)
 
 
 def _pkcs7_pad(data: bytes) -> bytes:
@@ -69,10 +76,17 @@ class FileDecryptTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             decrypt_binary_envelope(blob128[:-1] + bytes([blob128[-1] ^ 0xFF]), key128, expected_version=3)
 
-    def test_detect_file_format(self):
+    def test_detect_file_format_expanded_signatures(self):
         self.assertEqual(detect_file_format(b"", 0), "empty")
         self.assertEqual(detect_file_format(b"%PDF-1.7\n", 100), "pdf")
         self.assertEqual(detect_file_format(b"\xf6\xf1\x01\x00\x02\x0080", 128), "safechat_encrypted")
+        self.assertEqual(detect_file_format(b"Rar!\x1a\x07\x01\x00", 512), "rar")
+        self.assertEqual(detect_file_format(b"\x1f\x8b\x08\x00", 256), "gzip")
+        self.assertEqual(detect_file_format(b"7z\xbc\xaf\x27\x1c\x00\x04", 256), "7z")
+        self.assertEqual(detect_file_format(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1\x00", 512), "ole2_office")
+        self.assertEqual(detect_file_format(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00", 1024), "mp4")
+        yaml_bytes = ("key: 测试值\nlines: " + "a" * 5000).encode("utf-8")
+        self.assertEqual(detect_file_format(yaml_bytes[:4096], len(yaml_bytes)), "utf8_text")
         blob = _make_ding_binary(b"%PDF-1.4\n%%EOF", b"K" * 16, crypto_type=1, version=1, iv=b"I" * 16)
         self.assertEqual(detect_file_format(blob[:16], len(blob)), "ding_binary_candidate")
 
@@ -104,9 +118,10 @@ class FileDecryptTests(unittest.TestCase):
             self.assertEqual(report["crypto_type"], 1)
             self.assertEqual(report["key_version"], 2)
             self.assertEqual(report["detected_format"], "pdf")
+            self.assertIsNone(report["integrity_warning"])
             self.assertEqual(out.read_bytes(), pdf)
 
-            with self.assertRaises(FileExistsError):
+            with self.assertRaises(FileDecryptError) as ctx:
                 decrypt_file(
                     src,
                     out,
@@ -114,11 +129,12 @@ class FileDecryptTests(unittest.TestCase):
                     safechat_decrypt_fn=lambda _c, payload: payload[8:],
                     key_provider_factory=lambda: _FakeProvider(corp, 2, 1, key),
                 )
+            self.assertEqual(ctx.exception.code, "output_exists")
 
-    def test_decrypt_file_single_layer_safechat_and_plaintext_passthrough(self):
+    def test_decrypt_file_single_layer_and_pdf_eof_warning_and_size_limit(self):
         corp = "dingTestCorp002"
-        pdf = b"%PDF-1.4\nSingle layer\n%%EOF"
-        outer = b"\xf6\xf1\x01\x00" + pdf
+        truncated_pdf = b"%PDF-1.4\nTruncated"
+        outer = b"\xf6\xf1\x01\x00" + truncated_pdf
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -133,13 +149,75 @@ class FileDecryptTests(unittest.TestCase):
             )
             self.assertEqual(report["layers"], ["safechat"])
             self.assertEqual(report["detected_format"], "pdf")
-            self.assertEqual(out.read_bytes(), pdf)
+            self.assertEqual(report["integrity_warning"], "pdf_missing_eof")
 
-            plain_out = root / "copy.pdf"
-            plain_report = decrypt_file(out, plain_out, corp)
-            self.assertEqual(plain_report["status"], "already_plaintext")
-            self.assertEqual(plain_report["layers"], [])
-            self.assertEqual(plain_out.read_bytes(), pdf)
+            with self.assertRaises(FileDecryptError) as ctx:
+                decrypt_file(src, root / "too_big.pdf", corp, max_bytes=4)
+            self.assertEqual(ctx.exception.code, "input_too_large")
+
+    def test_bad_padding_fails_closed_with_no_output_and_cli_error_json(self):
+        corp = "dingTestCorp003"
+        key = b"K" * 16
+        wrong_key = b"W" * 16
+        iv = b"1234567890abcdef"
+        inner = _make_ding_binary(b"%PDF-1.4\n%%EOF", key, crypto_type=1, version=1, iv=iv)
+        outer = b"\xf6\xf1\x01\x00" + inner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "enc.bin"
+            src.write_bytes(outer)
+            out = root / "should_not_exist.pdf"
+
+            with self.assertRaises(FileDecryptError) as ctx:
+                decrypt_file(
+                    src,
+                    out,
+                    corp,
+                    safechat_decrypt_fn=lambda _c, payload: payload[4:],
+                    key_provider_factory=lambda: _FakeProvider(corp, 1, 1, wrong_key),
+                )
+            self.assertEqual(ctx.exception.code, "ding_decrypt_failed")
+            self.assertFalse(out.exists())
+
+            from io import StringIO
+            from contextlib import redirect_stdout
+            buf = StringIO()
+            with redirect_stdout(buf):
+                rc = file_decrypt_main(["--input", str(src), "--output", str(out), "--corp-id", "badcorp"])
+            self.assertEqual(rc, 1)
+            err = json.loads(buf.getvalue())
+            self.assertFalse(err["ok"])
+            self.assertEqual(err["error_code"], "invalid_corp_id")
+            self.assertEqual(err["stage"], "input")
+
+    def test_discover_safety_files_handles_zero_one_and_multiple_profiles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            appdata = Path(tmp)
+            with self.assertRaises(FileDecryptError) as ctx0:
+                discover_safety_files(appdata_dir=appdata)
+            self.assertEqual(ctx0.exception.code, "dingtalk_roaming_not_found")
+
+            dt = appdata / "DingTalk"
+            s1 = dt / "1001_v2" / "SafetyFiles"
+            s1.mkdir(parents=True)
+            with self.assertRaises(FileDecryptError) as ctx_empty:
+                discover_safety_files(appdata_dir=appdata)
+            self.assertEqual(ctx_empty.exception.code, "safechat_safety_files_not_found")
+
+            (s1 / "ahkey_256.store").write_bytes(b"k1")
+            found_dir, found_uid = discover_safety_files(appdata_dir=appdata)
+            self.assertEqual((found_dir, found_uid), (s1, "1001"))
+
+            s2 = dt / "2002_v2" / "SafetyFiles"
+            s2.mkdir(parents=True)
+            (s2 / "ahkey_256.store").write_bytes(b"k2")
+            with self.assertRaises(FileDecryptError) as ctx_ambig:
+                discover_safety_files(appdata_dir=appdata)
+            self.assertEqual(ctx_ambig.exception.code, "ambiguous_safechat_safety_files")
+
+            found_dir2, found_uid2 = discover_safety_files(appdata_dir=appdata, my_id="2002")
+            self.assertEqual((found_dir2, found_uid2), (s2, "2002"))
 
 
 if __name__ == "__main__":
