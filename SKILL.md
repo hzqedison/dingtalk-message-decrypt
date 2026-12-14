@@ -75,6 +75,19 @@ python <skill>/scripts/file_decrypt.py --input <加密文件> --output <明文�
 - 需已登录且版本匹配的 Windows 钉钉客户端及本机 `SafetyFiles` 缓存（按 `corp_id` 与版本定向解密，不遍历猜企业 key）；密钥只在内存使用，不落盘、不打印。
 - 如传入已是明文的文件（PDF/PNG/JPEG/GIF/WEBP/ZIP），会安全直通输出并标记 `status="already_plaintext"`；已存在目标默认不覆盖（需显式 `--overwrite`）。
 
+## 加密聊天图片本机缓存定位（只读）
+
+当 `dws_decrypt.py` 输出的 `unresolved.jsonl` 中出现 `messageType="encrypted"` 且 `content=""`（如 `mediaContent.type="image_ocr"`、`status="unavailable"`）的加密聊天图片、无 `mediaId`/`fileId` 可供下载时，可使用 `scripts/image_cache.py` 从本机 Windows 钉钉客户端缓存（`%APPDATA%\DingTalk\*_v2\ImageFiles\<org_id>\`）中按时间窗定位已加载的明文原图候选：
+
+```text
+python <skill>/scripts/image_cache.py --around "2026-12-14 15:16:27" --window-seconds 120
+python <skill>/scripts/image_cache.py --from-unresolved <dws_decrypt输出目录>
+```
+
+- 100% 纯磁盘只读（不打开进程、不读内存、不加载 DLL），默认跳过 `.webp` 缩略图并按需支持 `--query <关键词>`、`--space-id <数字空间ID>`、`--org-id <数字orgId>`、`--copy-to <目录>`。
+- 仅能命中已在 Windows 钉钉 PC 客户端加载/查看过的图片；输出恒定标记 `api_identity_verified=false`，不自动回填 API 记录，需结合图片内容与群聊上下文复核归属。
+- Windows 运行仓库单测建议使用 `python -B -m unittest ...`（禁止生成 `.pyc`），避免触发安全软件对测试字节码缓存的静态误报。
+
 ## 维护
 
 调用方接入与解密适配统一在本仓库维护。出现模式日志不符、包装输出误作输入、
