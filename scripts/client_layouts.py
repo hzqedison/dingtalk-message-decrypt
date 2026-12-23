@@ -52,12 +52,19 @@ LAYOUT_261117008 = NativeLayout(
     0x5ECC0D0, 0xA5819F8, 0xA56FA78, 0x89946D0, 0x8BD2F31,
     0x73350C8, 0xFABE00, 0x7344A40, 0x737C608, 0x887D948, 0x887D7E0,
 )
+# Disk-verified whole-function/RTTI bindings; resident message observation is
+# intentionally not enabled for this profile. Runtime acceptance is separate.
+LAYOUT_261221001 = NativeLayout(
+    0x5FDF400, 0xA74E808, 0xA73C5D8, 0x8B02AC0, 0x8EBE1C1,
+    0x8B04D80, 0x38AE770, 0x74BBE18, 0x74EC5D8, 0x89E8250, 0x89E80E8,
+)
 LAYOUTS = MappingProxyType({
     compatibility.LEGACY_PROFILE.id: LEGACY_LAYOUT,
     compatibility.CLIENT_261018001.id: LAYOUT_261018001,
     compatibility.CLIENT_261021001.id: LAYOUT_261021001,
     compatibility.CLIENT_261029005.id: LAYOUT_261029005,
     compatibility.CLIENT_261117008.id: LAYOUT_261117008,
+    compatibility.CLIENT_261221001.id: LAYOUT_261221001,
 })
 
 

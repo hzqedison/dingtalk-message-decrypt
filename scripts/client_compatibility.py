@@ -51,8 +51,15 @@ CLIENT_261117008 = ClientProfile(
     ('ding_key_provider', 'conversation_identity'),
     'runtime_sample_verified',
 )
+CLIENT_261221001 = ClientProfile(
+    'windows-x64-261221001',
+    '9.0.18.261221001',
+    'd1c30a6d086516fe0d1ed589a5e4a047cf09a66b3d190fa05f0f5ad7a6bc40d2',
+    ('ding_key_provider', 'conversation_identity'),
+    'runtime_sample_verified',
+)
 PROFILES = (LEGACY_PROFILE, CLIENT_261018001, CLIENT_261021001, CLIENT_261029005,
-            CLIENT_261117008)
+            CLIENT_261117008, CLIENT_261221001)
 
 
 class ClientCompatibilityError(ValueError):
