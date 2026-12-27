@@ -197,6 +197,36 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(runner.calls, [])
         self.assertEqual(report["decrypt_calls"], 0)
 
+    def test_policy_disabled_reason_variants_persist_without_mislabelling_query_failure(self):
+        rows = [message("a"), message("b", content=cipher("two"))]
+        for reason in ("org_crypto_disabled", "crypto_disabled_by_switch"):
+            with self.subTest(reason=reason):
+                tmp = tempfile.TemporaryDirectory(prefix="test_dws_policy_var_")
+                try:
+                    src = Path(tmp.name) / "input.json"
+                    out = Path(tmp.name) / "out"
+                    src.write_text(json.dumps({"messages": rows}), encoding="utf-8")
+                    runner = FakeRunner([(1, json.dumps({"reason": reason}), "")])
+                    report = p.resolve_batch([src], out, scope="fixture-account", runner=runner)
+                    self.assertEqual(len(runner.decrypt_calls), 1)
+                    self.assertEqual(report["server_stop_reason"], "CRYPTO_DISABLED")
+                    runner2 = FakeRunner([])
+                    report2 = p.resolve_batch([src], out, scope="fixture-account", runner=runner2)
+                    self.assertEqual(runner2.calls, [])
+                    self.assertEqual(report2["decrypt_calls"], 0)
+                finally:
+                    tmp.cleanup()
+        tmp = tempfile.TemporaryDirectory(prefix="test_dws_policy_qfail_")
+        try:
+            src = Path(tmp.name) / "input.json"
+            out = Path(tmp.name) / "out"
+            src.write_text(json.dumps({"messages": rows}), encoding="utf-8")
+            runner = FakeRunner([(1, json.dumps({"reason": "policy_query_failed"}), "")])
+            report = p.resolve_batch([src], out, scope="fixture-account", runner=runner)
+            self.assertEqual(report["server_stop_reason"], "decrypt_failed")
+        finally:
+            tmp.cleanup()
+
     def test_retry_is_explicit_and_can_clear_policy(self):
         self.run_batch([message()], [(1, "CRYPTO_DISABLED", "")])
         report, readable, _, _, runner = self.run_batch([message()], [{"ok": True, "plaintext": "retry fixture"}], server="retry")

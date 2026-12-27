@@ -221,6 +221,48 @@ class FetchTests(unittest.TestCase):
         _, report, _ = self.run_fetch([response],conversation_ids=None)
         self.assertFalse(report['complete'])
 
+    def test_discovery_command_uses_page_all_and_matching_timeout(self):
+        response = {"ok": True, "data": {"complete": True, "conversations": []},
+                    "meta": {"pagination": {"endpoint_exhausted": True}}}
+        _, report, runner = self.run_fetch([response], conversation_ids=None)
+        self.assertTrue(report["complete"])
+        cmd = runner.calls[0]
+        self.assertIn("--page-all", cmd)
+        self.assertEqual(cmd[cmd.index("--page-limit") + 1], "500")
+        self.assertEqual(cmd[cmd.index("--total-timeout") + 1], "480")
+        self.assertEqual(cmd[cmd.index("--timeout") + 1], "480")
+
+    def test_cursor_continuation_complete_false_with_complete_stop_reason_succeeds(self):
+        first = {"data": {"complete": False, "hasMore": True, "stopReason": "page_limit",
+                          "conversations": [{"conversationId": "c1", "type": "group"}]},
+                 "meta": {"pagination": {"endpoint_exhausted": False, "next_token": "tok1"}}}
+        second = {"data": {"complete": False, "hasMore": False, "stopReason": "complete",
+                           "conversations": []},
+                  "meta": {"pagination": {"endpoint_exhausted": True}}}
+        _, report, runner = self.run_fetch([first, second, page([message()])], conversation_ids=None)
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["conversation_count"], 1)
+        self.assertEqual(runner.calls[1][runner.calls[1].index("--cursor") + 1], "tok1")
+
+    def test_cursor_continuation_timeout_or_missing_stop_reason_stays_partial(self):
+        for tail_data in (
+            {"complete": False, "hasMore": False, "stopReason": "timeout", "conversations": []},
+            {"complete": False, "hasMore": False, "conversations": []},
+        ):
+            with self.subTest(tail_data=tail_data):
+                tmp = tempfile.TemporaryDirectory(prefix="test_dws_fetch_cursor_")
+                try:
+                    first = {"data": {"complete": False, "hasMore": True, "stopReason": "page_limit",
+                                      "conversations": [{"conversationId": "c1", "type": "group"}]},
+                             "meta": {"pagination": {"endpoint_exhausted": False, "next_token": "tok1"}}}
+                    second = {"data": tail_data, "meta": {"pagination": {"endpoint_exhausted": True}}}
+                    runner = Runner([first, second])
+                    _, report = fetch.fetch_snapshot(Path(tmp.name), LO, HI, conversation_ids=None, runner=runner)
+                    self.assertFalse(report["complete"])
+                    self.assertEqual(report["errors"][0]["reason"], "upstream_partial")
+                finally:
+                    tmp.cleanup()
+
     def test_normal_success_pages_continue_and_preserve_kind_filter(self):
         first = {"data":{"complete":False,"conversations":[{"conversationId":"direct1","type":"direct"}]},
                  "meta":{"pagination":{"endpoint_exhausted":False,"next_token":"next"}}}

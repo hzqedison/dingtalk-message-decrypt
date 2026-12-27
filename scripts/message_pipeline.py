@@ -328,9 +328,11 @@ class FullDecryptor:
             return result
         # Successful text may legitimately discuss an error code. Inspect only failures.
         diagnostic = json.dumps({k: payload[k] for k in ('error','code','reason','message') if k in payload}) if isinstance(payload,dict) else stdout
-        if (not isinstance(payload,dict) or payload.get('ok') is not True) and (
-                'CRYPTO_DISABLED' in diagnostic or 'crypto disabled by switch' in diagnostic.lower()
-                or 'CRYPTO_DISABLED' in stderr or 'crypto disabled by switch' in stderr.lower()):
+        diag_lower = (diagnostic + '\n' + stderr).lower()
+        if (not isinstance(payload,dict) or payload.get('ok') is not True) and any(
+                marker in diag_lower for marker in (
+                    'crypto_disabled', 'crypto disabled by switch',
+                    'crypto_disabled_by_switch', 'org_crypto_disabled')):
             self.cache.set_disabled('CRYPTO_DISABLED')
             return {'status':'unresolved','reason':'CRYPTO_DISABLED'}
         # Unknown/auth/transport failures stop the run; no blind batch retries.

@@ -218,8 +218,8 @@ def fetch_snapshot(out_dir, start, end, conversation_ids=None, kind="all",
     if not discovery["complete"]:
         for _ in range(max_pages):
             cmd = ["dws", "chat", "+recent-conversations", "--start", start, "--end", end,
-                   "--limit", "100", "--page-limit", "500", "--page-delay", "100",
-                   "--total-timeout", "480", "--format", "json", "--timeout", "120"]
+                   "--limit", "100", "--page-all", "--page-limit", "500", "--page-delay", "100",
+                   "--total-timeout", "480", "--timeout", "480", "--format", "json"]
             cursor = discovery["cursor"]
             if cursor:
                 cmd.extend(["--cursor", cursor])
@@ -256,8 +256,18 @@ def fetch_snapshot(out_dir, start, end, conversation_ids=None, kind="all",
             next_cursor = pagination.get("next_token")
             exhausted = pagination.get("endpoint_exhausted") is True
             failed_blocks = data.get("failed")
-            if (invalid or failed_blocks or response.get("failedCount", 0)
-                    or exhausted and data.get("complete") is False):
+            cursor_exhausted_complete = (
+                bool(cursor)
+                and exhausted
+                and data.get("hasMore") is not True
+                and data.get("stopReason") in ("complete", "source_complete")
+            )
+            incomplete_exhausted = (
+                exhausted
+                and data.get("complete") is False
+                and not cursor_exhausted_complete
+            )
+            if invalid or failed_blocks or response.get("failedCount", 0) or incomplete_exhausted:
                 error = "upstream_partial"
             elif exhausted:
                 discovery["complete"] = True
