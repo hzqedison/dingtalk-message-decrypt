@@ -282,6 +282,21 @@ class ImageCacheTests(unittest.TestCase):
             self.assertFalse(err_payload["ok"])
             self.assertEqual(err_payload["error_code"], "invalid_time_arguments")
 
+    def test_discover_image_dir_supports_v3_prefers_highest_version_and_ignores_tmp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            appdata = Path(tmp)
+            dt = appdata / "DingTalk"
+            v2_org = dt / "2f819ecb97750dc81379_v2" / "ImageFiles" / "30767088"
+            v3_org = dt / "2f819ecb97750dc81379_v3" / "ImageFiles" / "30767088"
+            tmp_org = dt / "2f819ecb97750dc81379_v3_tmp" / "ImageFiles" / "30767088"
+            for p in (v2_org, v3_org, tmp_org):
+                p.mkdir(parents=True)
+
+            found_dir, uid, org_id = discover_image_dir(appdata_dir=appdata)
+            self.assertEqual(found_dir, v3_org)
+            self.assertEqual(uid, "2f819ecb97750dc81379")
+            self.assertEqual(org_id, "30767088")
+
 
 if __name__ == "__main__":
     unittest.main()

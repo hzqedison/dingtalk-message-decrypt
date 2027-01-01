@@ -40,8 +40,8 @@ python <skill>/scripts/dws_decrypt.py --conversation-id <cid> --start "2026-10-0
 可运行 `python <skill>/scripts/client_doctor.py --dll "<实际 MainFrame.dll 路径>"` 生成无正文、无密钥的离线诊断。
 已知指纹也不代表业务恢复；新版本接入与验收见 [客户端兼容性](references/client-compatibility.md)。
 `261015001`、`261018001`、`261021001` 使用各自的布局，按 DLL 指纹自动选择，无需修改日报或支持项目。
-`9.0.10.261117008`、`9.0.18.261221001` 分别启用已核验的密钥与会话身份布局，同样不启用 `typed_messages`；
-核验边界见 [261117008 核验记录](references/client-261117008-validation.md) 与 [261221001 核验记录](references/client-261221001-validation.md)。
+`9.0.10.261117008`、`9.0.18.261221001`、`9.0.20.261229012` 分别启用已核验的密钥与会话身份布局，同样不启用 `typed_messages`；
+核验边界见 [261117008 核验记录](references/client-261117008-validation.md)、[261221001 核验记录](references/client-261221001-validation.md) 与 [261229012 核验记录](references/client-261229012-validation.md)。
 `9.0.5.261029005` 新增限定的密钥与会话身份布局；客户端驻留正文观察尚未启用。
 本机原失败样本与批量恢复须单独验收，见 [261029005 核验记录](references/client-261029005-validation.md)。
 `9.0.4.261021001` 已在维护端完成静态核验、真实进程初始化及一条保存正文的修复前后对照；
@@ -79,7 +79,7 @@ python <skill>/scripts/file_decrypt.py --input <加密文件> --output <明文�
 
 ## 加密聊天图片本机缓存定位（只读）
 
-当 `dws_decrypt.py` 输出的 `unresolved.jsonl` 中出现 `messageType="encrypted"` 且 `content=""`（如 `mediaContent.type="image_ocr"`、`status="unavailable"`）的加密聊天图片、无 `mediaId`/`fileId` 可供下载时，可使用 `scripts/image_cache.py` 从本机 Windows 钉钉客户端缓存（`%APPDATA%\DingTalk\*_v2\ImageFiles\<org_id>\`）中按时间窗定位已加载的明文原图候选：
+当 `dws_decrypt.py` 输出的 `unresolved.jsonl` 中出现 `messageType="encrypted"` 且 `content=""`（如 `mediaContent.type="image_ocr"`、`status="unavailable"`）的加密聊天图片、无 `mediaId`/`fileId` 可供下载时，可使用 `scripts/image_cache.py` 从本机 Windows 钉钉客户端缓存（`%APPDATA%\DingTalk\*_v2` / `*_v3\ImageFiles\<org_id>\`）中按时间窗定位已加载的明文原图候选：
 
 ```text
 python <skill>/scripts/image_cache.py --around "2026-12-14 15:16:27" --window-seconds 120

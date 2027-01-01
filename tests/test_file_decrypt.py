@@ -219,6 +219,23 @@ class FileDecryptTests(unittest.TestCase):
             found_dir2, found_uid2 = discover_safety_files(appdata_dir=appdata, my_id="2002")
             self.assertEqual((found_dir2, found_uid2), (s2, "2002"))
 
+    def test_discover_safety_files_supports_v3_prefers_highest_version_and_ignores_tmp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            appdata = Path(tmp)
+            dt = appdata / "DingTalk"
+            s_v2 = dt / "2f819ecb97750dc81379_v2" / "SafetyFiles"
+            s_v3 = dt / "2f819ecb97750dc81379_v3" / "SafetyFiles"
+            s_tmp = dt / "2f819ecb97750dc81379_v3_tmp" / "SafetyFiles"
+            for p in (s_v2, s_v3, s_tmp):
+                p.mkdir(parents=True)
+                (p / "ahkey_256.store").write_bytes(b"k")
+
+            found_dir, found_uid = discover_safety_files(appdata_dir=appdata)
+            self.assertEqual((found_dir, found_uid), (s_v3, "2f819ecb97750dc81379"))
+
+            explicit_dir, explicit_uid = discover_safety_files(safety_dir=s_v3)
+            self.assertEqual((explicit_dir, explicit_uid), (s_v3, "2f819ecb97750dc81379"))
+
 
 if __name__ == "__main__":
     unittest.main()

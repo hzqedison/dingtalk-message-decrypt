@@ -18,6 +18,7 @@ import re
 import sys
 
 ORG_DIR_RE = re.compile(r"^\d{5,}$")
+ACCOUNT_DIR_RE = re.compile(r"^(.+)_v(\d+)$")
 THUMB_NAME_RE = re.compile(r"^(\d+)_(\d+)\.([A-Za-z0-9]+)$")
 FULL_NAME_RE = re.compile(r"^(\d+)_(\d+)_(.+)$")
 IMAGE_FORMATS = frozenset({"png", "jpeg", "gif", "webp"})
@@ -187,17 +188,27 @@ def discover_image_dir(
             hint="Ensure Windows DingTalk PC client has logged in on this machine or pass --image-dir.",
         )
 
-    matches: list[tuple[Path, str]] = []
-    for candidate in sorted(dingtalk_dir.glob("*_v2/ImageFiles")):
+    by_uid: dict[str, tuple[int, Path]] = {}
+    for entry in sorted(dingtalk_dir.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir():
+            continue
+        dir_match = ACCOUNT_DIR_RE.fullmatch(entry.name)
+        if not dir_match:
+            continue
+        uid, ver = dir_match.group(1), int(dir_match.group(2))
+        if not uid or (my_id is not None and uid != my_id):
+            continue
+        candidate = entry / "ImageFiles"
         if candidate.is_dir():
-            uid = candidate.parent.name[:-3]
-            if uid and (my_id is None or uid == my_id):
-                matches.append((candidate, uid))
+            prev = by_uid.get(uid)
+            if prev is None or ver > prev[0]:
+                by_uid[uid] = (ver, candidate)
+    matches: list[tuple[Path, str]] = [(path, uid) for uid, (_ver, path) in sorted(by_uid.items())]
     if not matches:
         raise ImageCacheError(
             "image_cache_not_found",
             "discovery",
-            "No DingTalk *_v2/ImageFiles directory found",
+            "No DingTalk *_v2/*_v3/ImageFiles directory found",
             hint="Ensure DingTalk PC client has cached images or pass --image-dir / --my-id explicitly.",
         )
     if len(matches) != 1:

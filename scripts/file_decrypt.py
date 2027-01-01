@@ -20,6 +20,7 @@ from ding_codec import decrypt_binary_envelope, parse_binary_envelope
 SAFECHAT_MAGIC = b"\xf6\xf1"
 DEFAULT_MAX_BYTES = 512 * 1024 * 1024
 CORP_RE = re.compile(r"^ding[0-9a-zA-Z]+$")
+ACCOUNT_DIR_RE = re.compile(r"^(.+)_v(\d+)$")
 PLAINTEXT_FORMATS = frozenset({
     "pdf", "png", "jpeg", "gif", "webp", "zip_office",
     "rar", "gzip", "7z", "ole2_office", "mp4", "utf8_text",
@@ -164,9 +165,9 @@ def discover_safety_files(
             )
         resolved_id = my_id
         if not resolved_id:
-            parent_name = target.parent.name
-            if parent_name.endswith("_v2"):
-                resolved_id = parent_name[:-3]
+            parent_match = ACCOUNT_DIR_RE.fullmatch(target.parent.name)
+            if parent_match:
+                resolved_id = parent_match.group(1)
         if not resolved_id:
             raise FileDecryptError(
                 "missing_my_id",
@@ -189,12 +190,22 @@ def discover_safety_files(
             hint="Ensure Windows DingTalk desktop client has logged in on this machine or pass --safety-dir.",
         )
 
-    matches: list[tuple[Path, str]] = []
-    for candidate in sorted(dingtalk_dir.glob("*_v2/SafetyFiles")):
+    by_uid: dict[str, tuple[int, Path]] = {}
+    for entry in sorted(dingtalk_dir.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir():
+            continue
+        dir_match = ACCOUNT_DIR_RE.fullmatch(entry.name)
+        if not dir_match:
+            continue
+        uid, ver = dir_match.group(1), int(dir_match.group(2))
+        if not uid or (my_id is not None and uid != my_id):
+            continue
+        candidate = entry / "SafetyFiles"
         if (candidate / "ahkey_256.store").is_file():
-            uid = candidate.parent.name[:-3]
-            if uid and (my_id is None or uid == my_id):
-                matches.append((candidate, uid))
+            prev = by_uid.get(uid)
+            if prev is None or ver > prev[0]:
+                by_uid[uid] = (ver, candidate)
+    matches: list[tuple[Path, str]] = [(path, uid) for uid, (_ver, path) in sorted(by_uid.items())]
     if not matches:
         raise FileDecryptError(
             "safechat_safety_files_not_found",
